@@ -100,6 +100,39 @@ func connectionTestContext(router *input.Router, ops *op.Ops) C {
 		Constraints: layout.Constraints{Max: image.Pt(680, 4000)}}
 }
 
+func TestWindowsDNSRetryRowFollowsProcessSelection(t *testing.T) {
+	v := newView(newController(defaultSettings()), &pinger{}, &checker{}, nil, func() {})
+	cv := &v.connections
+	cv.load(defaultSettings())
+	cv.retryWindowsDNS.Value = true
+	cv.traceProcesses.SetText("TraceOnly.exe")
+	router := new(input.Router)
+	check := func(want bool) {
+		t.Helper()
+		ops := new(op.Ops)
+		row := v.windowsDNSRetryRow(connectionTestContext(router, ops))
+		router.Frame(ops)
+		if (row.Size.Y > 0) != want || !cv.retryWindowsDNS.Value {
+			t.Fatalf("processes %q: row height %d, want visible=%v and setting preserved", cv.processes.Text(), row.Size.Y, want)
+		}
+	}
+	check(false)
+	cv.processes.SetText("  \n\t")
+	check(false)
+	choice := &connectionProcessChoice{name: "Browser.exe"}
+	cv.picker.rows = []*connectionProcessChoice{choice}
+	choice.checked.Value = true
+	cv.picker.merge(&cv.processes)
+	check(true)
+	choice.checked.Value = false
+	cv.picker.merge(&cv.processes)
+	check(false)
+	cv.processes.SetText("Manual.exe\n")
+	check(true)
+	cv.processes.SetText("")
+	check(false)
+}
+
 func TestConnectionModeSelectorSwitchesModes(t *testing.T) {
 	v := newView(newController(defaultSettings()), &pinger{}, &checker{}, nil, func() {})
 	v.connections.load(defaultSettings())
@@ -140,6 +173,43 @@ func TestConnectionModeSelectorSwitchesModes(t *testing.T) {
 	frame()
 	if v.connections.enabled.Value || v.connections.mode != "off" {
 		t.Fatalf("did not switch back to off: mode=%q enabled=%v", v.connections.mode, v.connections.enabled.Value)
+	}
+}
+
+func TestConnectionWarpKeepsStandaloneVPNInSession(t *testing.T) {
+	for _, profile := range []string{
+		"vless://00000000-0000-4000-8000-000000000001@one.example:443?security=tls",
+		`{"type":"socks","server":"one.example","server_port":1080}`,
+	} {
+		s := defaultSettings()
+		var cv connectionView
+		cv.load(s)
+		cv.setMode("vpn", time.Now())
+		cv.config.SetText(profile)
+		vpn, _, err := cv.draft()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Connection = vpn
+		cv.load(s)
+		cv.setMode("warp", time.Now())
+		warp, _, err := cv.draft()
+		if err != nil || warp.Protocol != "warp" || len(warp.Config) != 0 || warp.SourceText != "" || warp.Subscription != nil {
+			t.Fatal("WARP must not persist the standalone VPN profile")
+		}
+		s.Connection = warp
+		cv.load(s)
+		cv.setMode("vpn", time.Now())
+		back, _, err := cv.draft()
+		if err != nil || !reflect.DeepEqual(back, vpn) || cv.config.Text() != profile || cv.config.Mask == 0 {
+			t.Fatal("VPN profile lost or exposed after applying WARP")
+		}
+		var fresh connectionView
+		fresh.load(s)
+		fresh.setMode("vpn", time.Now())
+		if fresh.config.Text() != "" {
+			t.Fatal("a fresh view must not inherit an unsaved profile")
+		}
 	}
 }
 

@@ -122,19 +122,21 @@ type connectionView struct {
 	warpImportBtn widget.Clickable
 	warpConf      widget.Editor
 
-	mode          string
-	prevMode      string
-	modeSince     time.Time
-	modeButtons   [4]widget.Clickable
-	enabled       widget.Bool
-	protocol      string
-	epic          widget.Bool
-	epicRouting   widget.Enum // "auto" or "always"
-	discord       widget.Bool
-	showConfig    widget.Bool
-	trace         widget.Bool
-	traceOpen     widget.Clickable
-	traceExpanded bool
+	mode            string
+	prevMode        string
+	modeSince       time.Time
+	modeButtons     [4]widget.Clickable
+	enabled         widget.Bool
+	protocol        string
+	epic            widget.Bool
+	epicRouting     widget.Enum // "auto" or "always"
+	islands         widget.Bool
+	discord         widget.Bool
+	retryWindowsDNS widget.Bool
+	showConfig      widget.Bool
+	trace           widget.Bool
+	traceOpen       widget.Clickable
+	traceExpanded   bool
 
 	config         widget.Editor
 	awgSavedText   string
@@ -211,12 +213,14 @@ func (cv *connectionView) load(s settings) {
 	migrateLegacyWarp(&s)
 	cv.enabled.Value = s.Connection.Enabled
 	cv.epic.Value = s.Connection.Epic
+	cv.islands.Value = s.Connection.EpicIslands
 	if s.Connection.EpicAlways {
 		cv.epicRouting.Value = "always"
 	} else {
 		cv.epicRouting.Value = "auto"
 	}
 	cv.discord.Value = s.Connection.Discord
+	cv.retryWindowsDNS.Value = s.Connection.RetryWindowsDNS
 
 	proto := s.Connection.Protocol
 	if proto == "" {
@@ -231,22 +235,20 @@ func (cv *connectionView) load(s settings) {
 	cv.modeSince = time.Time{}
 
 	cv.awgSavedText = ""
-	cv.vpnSavedText = ""
+	// WARP does not store a standalone VPN profile. Keep its editor text in
+	// this view only, so applying WARP does not discard it for this session.
+	if cv.mode != "warp" || subscriptionURL(strings.TrimSpace(cv.vpnSavedText)) {
+		cv.vpnSavedText = ""
+	}
 	rawStr := strings.TrimSpace(string(s.Connection.Config))
 	if rawStr == "null" {
 		rawStr = ""
 	}
 	displayText := s.Connection.SourceText
+	// Keep native JSON as entered. Converting it to .conf can drop settings
+	// (including an explicit zero keepalive) when only a domain is saved.
 	if displayText == "" {
-		if proto == "amneziawg" && rawStr != "" {
-			if cfg, err := vpn.ParseAWGJSON(s.Connection.Config); err == nil {
-				displayText = vpn.FormatWGConf(cfg)
-			} else {
-				displayText = rawStr
-			}
-		} else {
-			displayText = rawStr
-		}
+		displayText = rawStr
 	}
 
 	cv.loadSubscriptionView(s.Connection.Subscription)
@@ -400,17 +402,19 @@ func (cv *connectionView) draft() (connectionSettings, networkTraceSettings, err
 	}
 
 	cs := connectionSettings{
-		Enabled:      cv.enabled.Value,
-		Protocol:     protocol,
-		Config:       raw,
-		SourceText:   sourceText,
-		Epic:         cv.epic.Value,
-		EpicAlways:   cv.epicRouting.Value == "always",
-		Discord:      cv.discord.Value,
-		Domains:      domains,
-		Processes:    connectionProcessLines(cv.processes.Text()),
-		Final:        final,
-		Subscription: subscription,
+		Enabled:         cv.enabled.Value,
+		Protocol:        protocol,
+		Config:          raw,
+		SourceText:      sourceText,
+		Epic:            cv.epic.Value,
+		EpicAlways:      cv.epicRouting.Value == "always",
+		EpicIslands:     cv.islands.Value,
+		Discord:         cv.discord.Value,
+		Domains:         domains,
+		RetryWindowsDNS: cv.retryWindowsDNS.Value,
+		Processes:       connectionProcessLines(cv.processes.Text()),
+		Final:           final,
+		Subscription:    subscription,
 	}
 	ts := networkTraceSettings{
 		Enabled:   cv.trace.Value,
@@ -768,6 +772,7 @@ func (v *view) updateConnections(gtx C) {
 
 	busy := cv.applyDone != nil || cv.importing() || cv.speedRunning
 	if cv.reset.Clicked(gtx) && !busy {
+		cv.vpnSavedText = ""
 		cv.load(v.ctl.settings())
 		cv.message, cv.failed = "", false
 	}
@@ -1105,6 +1110,18 @@ func (v *view) vpnModePanel(gtx C) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 }
 
+// Check the editor after the picker has processed this frame's selection.
+func (v *view) windowsDNSRetryRow(gtx C) D {
+	cv := &v.connections
+	if strings.TrimSpace(cv.processes.Text()) == "" {
+		return D{}
+	}
+	return layout.Inset{Top: 8}.Layout(gtx, func(gtx C) D {
+		return v.switchRow(gtx, &cv.retryWindowsDNS, "Повторять сбойные DNS-запросы Windows через подключение",
+			"При сбое DNS в туннель могут попасть запросы имён от других приложений.")
+	})
+}
+
 func (v *view) connectionsBody(gtx C) D {
 	cv := &v.connections
 	if !cv.loaded {
@@ -1159,6 +1176,12 @@ func (v *view) connectionsBody(gtx C) D {
 				layout.Rigid(v.divider),
 				vspace(10),
 				layout.Rigid(func(gtx C) D {
+					return v.switchRow(gtx, &cv.islands, "Творческие карты", "Загрузка островов и подбор игроков во всех режимах")
+				}),
+				vspace(10),
+				layout.Rigid(v.divider),
+				vspace(10),
+				layout.Rigid(func(gtx C) D {
 					return v.switchRow(gtx, &cv.discord, "Discord", "Сообщения, медиафайлы, стримы и голосовые каналы")
 				}))
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
@@ -1170,7 +1193,7 @@ func (v *view) connectionsBody(gtx C) D {
 			if disabled {
 				gtx = gtx.Disabled()
 			}
-			kids := v.sectionTitle("Свои домены и приложения", "По одному домену в строке. Поддомены включаются автоматически.")
+			kids := v.sectionTitle("Свои домены и приложения", "По одному домену в строке, поддомены включаются автоматически. Список обновляется без перезапуска.")
 			kids = append(kids,
 				layout.Rigid(func(gtx C) D {
 					return v.field(gtx, &cv.domains, "Например, example.org", 3)
@@ -1182,7 +1205,8 @@ func (v *view) connectionsBody(gtx C) D {
 				vspace(4),
 				layout.Rigid(func(gtx C) D {
 					return v.connectionProcessEditor(gtx, &cv.processes, &cv.picker)
-				}))
+				}),
+				layout.Rigid(v.windowsDNSRetryRow))
 			if traceAvailable() {
 				kids = append(kids, vspace(10), layout.Rigid(func(gtx C) D {
 					return v.smallButton(gtx, &cv.traceOpen, "Диагностика (devtrace)", true)

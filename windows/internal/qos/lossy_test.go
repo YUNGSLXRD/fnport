@@ -36,12 +36,12 @@ func TestLossyOrFrozen(t *testing.T) {
 	}()
 	host := netip.MustParseAddr("127.0.0.1")
 	rs, err := Probe(host, 1, nil, 0)
-	if err != nil || Verdict(rs[0]) != "frozen" || IsLossy(rs[0]) {
+	if err != nil || Verdict(rs[0].Result()) != "frozen" || IsLossy(rs[0].Result()) {
 		t.Fatalf("frozen echo: %v %v", rs, err)
 	}
 	lossy.Store(true)
 	rs, err = Probe(host, 1, nil, 0)
-	if err != nil || !IsLossy(rs[0]) || Got(rs[0]) != 25 || Verdict(rs[0]) != "pass" {
+	if err != nil || !IsLossy(rs[0].Result()) || Got(rs[0].Result()) != 25 || Verdict(rs[0].Result()) != "pass" {
 		t.Fatalf("lossy echo: %v %v", rs, err)
 	}
 }

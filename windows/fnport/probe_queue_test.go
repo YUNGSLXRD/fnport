@@ -131,7 +131,7 @@ func TestSparseTTLRepliesDoNotChangeRuntimeTTL(t *testing.T) {
 	cfg.budget = 1
 	p := newProber(cfg, &counters{})
 	dst := srv.LocalAddr().(*net.UDPAddr).AddrPort()
-	if _, ok := p.searchTTL(dst, p.target(dst), func(int) bool { return false }, true); ok {
+	if _, ok := p.searchTTL(dst, p.target(dst), func(int) bool { return false }, true, probeWindow{}); ok {
 		t.Fatal("limited replies accepted as a passing port")
 	}
 	if got := p.fakeTTL(); got != cfg.fakeTTL {
@@ -139,5 +139,135 @@ func TestSparseTTLRepliesDoNotChangeRuntimeTTL(t *testing.T) {
 	}
 	if p.stat.snapshot().Tested != 1 {
 		t.Fatal("expected exactly one bounded local probe")
+	}
+}
+
+// Local model of a server that sends the first 25 replies on each port.
+// Repeated rounds and the nested TTL search must share the original deadline.
+func TestGameProbeDeadlineIncludesTTLSearch(t *testing.T) {
+	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	dst := srv.LocalAddr().(*net.UDPAddr).AddrPort()
+	payload := []byte("initial game datagram")
+	got := make(chan time.Time, 1)
+	go func() {
+		var buf [2048]byte
+		seen := make(map[netip.AddrPort]int)
+		for {
+			n, peer, err := srv.ReadFromUDPAddrPort(buf[:])
+			if err != nil {
+				return
+			}
+			switch {
+			case bytes.Equal(buf[:n], payload):
+				got <- time.Now()
+			case bytes.Equal(buf[:n], handshake):
+				seen[peer]++
+				if seen[peer] <= 25 {
+					srv.WriteToUDPAddrPort(buf[:n], peer)
+				}
+			}
+		}
+	}()
+	cfg := testConfig()
+	cfg.fakeTTL = 3
+	cfg.pairOffset = 0
+	e := newEngine(cfg, newChanDev(), clientIP, nil)
+	defer e.close()
+	start := time.Now()
+	f := &uflow{key: flowKey{50000, dst, clientIP}, game: true, started: start, last: start, pending: [][]byte{payload}}
+	e.flows[f.key] = f
+	done := make(chan struct{})
+	go func() { defer close(done); e.assign(f) }()
+	select {
+	case received := <-got:
+		if received.Sub(start) > maxProbeQueueWait+500*time.Millisecond {
+			t.Fatal("game packet held by probes", received.Sub(start))
+		}
+	case <-time.After(maxProbeQueueWait + time.Second):
+		t.Fatal("no game packet while waiting for TTL search")
+	}
+	<-done
+	p := e.prober
+	if !f.info(true).NoGood || p.stat.snapshot().Tested != 5 || p.pendingTTL == nil || p.pendingTTL.next != 1 || p.fakeTTL() != 3 {
+		t.Fatal("expected two complete rounds and one neighboring TTL, with no partial verdict", p.stat.snapshot())
+	}
+	before := p.searchAfter
+	p.searchTTL(dst, p.target(dst), e.busy, false, probeWindow{deadline: time.Now().Add(2 * time.Second)})
+	if p.pendingTTL == nil || p.pendingTTL.next != 2 || p.searchAfter != before || p.stat.snapshot().Tested != 6 {
+		t.Fatal("deferred search did not resume at the next TTL within the same cooldown")
+	}
+}
+
+func TestProbeWindowDoesNotSpendBudgetOnPartialRounds(t *testing.T) {
+	cfg := testConfig()
+	p := newProber(cfg, &counters{})
+	dst := netip.MustParseAddrPort("127.0.0.1:15099")
+	tg := p.target(dst)
+	none := func(int) bool { return false }
+	short := time.Now().Add(200 * time.Millisecond)
+	choice := p.pickBefore(dst, none, short, nil)
+	if choice.port != 0 || len(tg.tried) != 0 || p.budgetUsed != 0 || tg.badRounds != 0 || tg.silentRounds != 0 {
+		t.Fatal("started a round without room for full replies")
+	}
+	tg.good = []portChoice{{port: 31005, source: modeGame}}
+	if c := p.pickBefore(dst, none, time.Now().Add(200*time.Millisecond), nil); c.port != 31005 || p.budgetUsed != 0 {
+		t.Fatal("usable cached port discarded near deadline")
+	}
+	stop := make(chan struct{})
+	close(stop)
+	if (probeWindow{done: stop}).fits(0) {
+		t.Fatal("probe admitted after stop")
+	}
+}
+
+func TestProbePortsUseRemainingBudget(t *testing.T) {
+	cfg := testConfig()
+	cfg.budget = 24
+	p := newProber(cfg, &counters{})
+	dst := netip.MustParseAddrPort("127.0.0.1:15001")
+	tg := p.target(dst)
+	free := func(int) bool { return false }
+	p.budgetWindow, p.budgetUsed = time.Now(), 16
+	if got := p.probePorts(tg, 12, func(int) bool { return true }); len(got) != 0 || p.budgetUsed != 16 {
+		t.Fatal("busy ports counted as probes")
+	}
+	if got := p.probePorts(tg, 12, free); len(got) != 8 || p.budgetUsed != 24 {
+		t.Fatal("unused budget discarded", len(got), p.budgetUsed)
+	}
+	if got := p.probePorts(tg, 1, free); len(got) != 0 || p.budgetUsed != 24 {
+		t.Fatal("went over budget")
+	}
+	p.budgetWindow = time.Now().Add(-time.Minute)
+	if got := p.probePorts(tg, 2, free); len(got) != 2 || p.budgetUsed != 2 || p.budgetWarned {
+		t.Fatal("next window did not reset")
+	}
+}
+
+func TestReplacementPortEvidence(t *testing.T) {
+	p := newProber(testConfig(), &counters{})
+	dst := netip.MustParseAddrPort("127.0.0.1:15001")
+	tg := p.target(dst)
+	tg.good = []portChoice{{30001, modeBlind}, {30002, modeQoS}, {30003, modeGame}, {30004, modeGame}}
+	free := func(int) bool { return false }
+	if p.cachedTarget(dst) != tg || tg.available(free).port != 30003 {
+		t.Fatal("a fresh game-port check should take priority")
+	}
+	p.drop(dst, 30003)
+	if got := tg.available(func(n int) bool { return n == 30004 }); got.port != 30002 {
+		t.Fatal("used a frozen or occupied port instead of echo", got)
+	}
+	if p.cachedTarget(netip.MustParseAddrPort("127.0.0.1:9001")) != nil {
+		t.Fatal("shared evidence with another destination")
+	}
+	tg.ts = time.Now().Add(-p.cfg.verdictTTL - time.Second)
+	if p.cachedTarget(dst) != nil || p.targets[dst] != tg {
+		t.Fatal("expired cache reused or renewed during lookup")
+	}
+	if fresh := p.target(dst); fresh == tg || len(fresh.good) != 0 {
+		t.Fatal("old ports survived a new search")
 	}
 }

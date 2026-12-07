@@ -47,7 +47,7 @@ func sockControl(physical, udp bool) func(network, address string, c syscall.Raw
 				windows.WSAIoctl(h, sioUDPNetReset, (*byte)(unsafe.Pointer(&flag)), 4, nil, 0, &ret, nil, 0)
 			}
 			if physical {
-				serr = bindPhys(h)
+				serr = os.NewSyscallError("IP_UNICAST_IF", bindPhys(h))
 			}
 		})
 		if err != nil {

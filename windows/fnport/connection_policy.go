@@ -39,7 +39,7 @@ func (s connectionSettings) selects(owner wnet.ProcessOwner, domain string) bool
 	if !s.Enabled {
 		return false
 	}
-	if s.Epic && vpn.MatchEpic(domain, nil) {
+	if s.preferIslandTunnel(domain) || (s.Epic && vpn.MatchEpic(domain, nil)) {
 		return true
 	}
 	if s.Discord && (selectedProcess(owner.Name, []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"}) || vpn.MatchDomain(domain, vpn.DiscordDomains)) {
@@ -56,10 +56,12 @@ type connectionRouter struct {
 	failures    [2]connectionFailureWindow
 	cancel      context.CancelFunc
 	settings    connectionSettings
-	transport   *connectionTransport
+	transport   atomic.Pointer[connectionTransport]
+	watch       *connectionWatch
 	native      *warpTunnel
 	tcp         *tcpRelay
 	leases      *vpn.LeaseCache
+	extra       atomic.Pointer[domainRules]
 	trace       *networkTrace
 	always      atomic.Bool
 	conns       atomic.Int64
@@ -108,17 +110,30 @@ func (r *connectionRouter) dial(ctx context.Context, dst netip.AddrPort, udp boo
 		w.conns.Add(1)
 		return c, nil
 	}
-	if r.transport == nil {
+	transport := r.transport.Load()
+	if transport == nil {
 		return nil, fmt.Errorf("подключение недоступно")
 	}
 	var c net.Conn
 	var err error
-	if udp {
-		c, err = r.transport.udp(ctx, dst)
-	} else {
-		c, err = r.transport.dial(ctx, dst)
+	for {
+		if udp {
+			c, err = transport.udp(ctx, dst)
+		} else {
+			c, err = transport.dial(ctx, dst)
+		}
+		// A replacement can win while a SOCKS handshake is in flight. No
+		// application bytes have been sent yet, so retry on that verified core.
+		latest := r.transport.Load()
+		if err == nil || latest == nil || latest == transport || ctx.Err() != nil {
+			break
+		}
+		transport = latest
 	}
 	if err != nil {
+		if ctx.Err() == nil {
+			r.requestCheck(false)
+		}
 		r.fails.Add(1)
 		return nil, err
 	}
@@ -126,7 +141,7 @@ func (r *connectionRouter) dial(ctx context.Context, dst netip.AddrPort, udp boo
 	return c, nil
 }
 
-// works checks whether the active tunnel can open a TCP connection to 1.1.1.1:443.
+// A SOCKS CONNECT alone does not prove that the VPN can transfer data.
 func (r *connectionRouter) works() bool {
 	if r == nil {
 		return false
@@ -142,15 +157,16 @@ func (r *connectionRouter) works() bool {
 	if r.native != nil {
 		return r.native.works()
 	}
-	if r.transport != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if tr := r.transport.Load(); tr != nil {
+		ctx, cancel := context.WithTimeout(tr.ctx, 5*time.Second)
 		defer cancel()
-		c, err := r.transport.dial(ctx, netip.MustParseAddrPort("1.1.1.1:443"))
+		_, err := vpn.TraceExit(ctx, func(ctx context.Context, _ string) (net.Conn, error) {
+			return tr.dial(ctx, netip.MustParseAddrPort("1.1.1.1:443"))
+		})
 		if err != nil {
-			return false
+			r.requestCheck(false)
 		}
-		_ = c.Close()
-		return true
+		return err == nil
 	}
 	return false
 }
@@ -166,7 +182,12 @@ func measureProfilePing(ctx context.Context, protocol string, raw json.RawMessag
 	if parsed, err := netip.ParseAddr(host); err == nil && parsed.Is4() {
 		ip = parsed
 	} else {
-		ips := lookupAllContext(ctx, host)
+		var ips []netip.Addr
+		if protocol == "amneziawg" || protocol == "custom" {
+			ips = lookupAllContext(ctx, host)
+		} else {
+			ips = lookupVPNNode(ctx, host)
+		}
 		if len(ips) == 0 {
 			return 0, errors.New("dns_failed")
 		}
@@ -181,66 +202,6 @@ func measureProfilePing(ctx context.Context, protocol string, raw json.RawMessag
 			return wnet.DialUDP(cctx, ap)
 		},
 	)
-}
-
-// probeExit resolves exit country/city via GeoIP and measures one-shot server ping for non-WARP tunnels.
-func (r *connectionRouter) probeExit(ctx context.Context) {
-	if r == nil || r.settings.Protocol == "warp" {
-		return
-	}
-	if !r.probing.CompareAndSwap(false, true) {
-		return
-	}
-	changes.Add(1)
-	defer func() {
-		r.probing.Store(false)
-		changes.Add(1)
-	}()
-
-	tctx, cancel := context.WithTimeout(ctx, 9*time.Second)
-	defer cancel()
-
-	var (
-		wg        sync.WaitGroup
-		geoRep    vpn.ExitReport
-		geoErr    error
-		srvPing   time.Duration
-		srvPingOK bool
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		if d, err := measureProfilePingFunc(tctx, r.settings.Protocol, r.settings.Config, r.settings.Final); err == nil && d > 0 {
-			srvPing, srvPingOK = d, true
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		geoRep, geoErr = vpn.ProbeVPNExit(tctx, func(cctx context.Context, host string, port uint16) (net.Conn, error) {
-			var ip netip.Addr
-			if parsed, e := netip.ParseAddr(host); e == nil && parsed.Is4() {
-				ip = parsed
-			} else {
-				ips := lookupAllContext(cctx, host)
-				if len(ips) == 0 {
-					return nil, errors.New("geoip_dns_failed")
-				}
-				ip = ips[0]
-			}
-			return r.dial(cctx, netip.AddrPortFrom(ip, port), false)
-		})
-	}()
-	wg.Wait()
-
-	if geoErr == nil || srvPingOK {
-		if prev := r.exitReport.Load(); geoErr != nil && prev != nil {
-			geoRep = *prev
-		}
-		if srvPingOK {
-			geoRep.ServerPing = srvPing
-		}
-		r.exitReport.Store(&geoRep)
-	}
 }
 
 func (r *connectionRouter) owner(proto uint8, src, dst netip.AddrPort) wnet.ProcessOwner {
@@ -280,7 +241,7 @@ func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool 
 		if r.settings.Discord && dst.Port() >= 50000 && dst.Port() <= 65535 && inPrefixes(dst.Addr(), vpn.DiscordVoicePrefixes) {
 			return true
 		}
-		if svc := r.leases.ServiceOf(dst.Addr()); (svc == "discord" || svc == "extra") &&
+		if svc := r.serviceOf(dst.Addr()); (svc == "discord" || svc == "extra") &&
 			(dst.Port() == 443 || (dst.Port() >= 50000 && dst.Port() <= 65535)) {
 			return true
 		}
@@ -298,6 +259,13 @@ func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool 
 func connectionContext(parent context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(parent, 12*time.Second)
 }
+
+const (
+	statusCoreExited    = "ядро завершилось, ожидается повторный запуск"
+	statusVPNChecking   = "проверяю доступ через VPN…"
+	statusVPNOnline     = "доступ через VPN подтверждён"
+	statusVPNUnverified = "доступ через VPN не подтверждён"
+)
 
 func (c *controller) connectionStatus() string {
 	c.mu.Lock()
@@ -317,21 +285,16 @@ func (c *controller) connectionStatus() string {
 		}
 		return "ищет выход…"
 	}
-	if tr := r.transport; tr != nil {
-		select {
-		case <-tr.done:
-			tr.mu.Lock()
-			code := tr.exitCode
-			tr.mu.Unlock()
-			return fmt.Sprintf("ядро завершилось (код %d) — перезапустите fnport", code)
-		default:
-		}
+	if coreExited(r.transport.Load()) {
+		return statusCoreExited
 	}
-	n := r.conns.Load()
-	if n > 0 {
-		return fmt.Sprintf("подключено, соединений: %d", n)
+	if r.exitReport.Load() != nil {
+		return statusVPNOnline
 	}
-	return "готово к работе"
+	if r.probing.Load() {
+		return statusVPNChecking
+	}
+	return statusVPNUnverified
 }
 
 func (c *controller) connectionExit() *vpn.ExitReport {
@@ -361,6 +324,9 @@ func (c *controller) connectionExit() *vpn.ExitReport {
 				}
 			}
 		}
+		return nil
+	}
+	if coreExited(t.connection.transport.Load()) {
 		return nil
 	}
 	return t.connection.exitReport.Load()
@@ -412,7 +378,7 @@ func (c *controller) probeConnectionNow() {
 		}()
 		return
 	}
-	go r.probeExit(t.ctx)
+	r.requestCheck(true)
 }
 
 func (c *controller) nativeAWGActive() bool {

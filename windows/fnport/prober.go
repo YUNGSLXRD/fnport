@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	mrand "math/rand/v2"
 	"net"
@@ -12,18 +11,18 @@ import (
 	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
+	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
 
-// Port probing, as fnportd on the router does it: TSPU freezes a UDP flow to AWS after 25 packets
-// depending on (source port, server ip, server port). Probe the server's own game port with
+// Whether a UDP flow stalls can depend on both endpoints. Probe the server's own game port with
 // Unreal handshake packets (the server answers them statelessly) from several candidate source
 // ports, each preceded by the fake, and use a port that got all replies.
 
 const (
-	probePkts    = 30
-	probePass    = 26 // more than 25: no freeze; the margin is for loss
-	frozenMin    = 20 // a freeze stops at 24-25; far fewer is the server limiting or loss
+	probePkts    = qos.Pkts
+	probePass    = qos.PassMin   // more than 25: no freeze; the margin is for loss
+	frozenMin    = qos.FrozenMin // a freeze stops at 24-25; far fewer is the server limiting or loss
 	probeIv      = 30 * time.Millisecond
 	probeWait    = 400 * time.Millisecond
 	fakeGap      = 30 * time.Millisecond
@@ -78,9 +77,36 @@ type target struct {
 	good         []portChoice
 	tried        map[int]bool
 	silentRounds int
-	badRounds    int  // rounds in a row without a good port, with the fake
-	answered     bool // the server answered some probe: a silent round is its pause, not refusal
+	pauseUntil   time.Time // respect a server pause even across two assignments
+	badRounds    int       // rounds in a row without a good port, with the fake
+	answered     bool      // the server answered some probe: a silent round is its pause, not refusal
 	mode         mode
+}
+
+// An empty window is used only for standalone probes with no waiting game
+// packets. Admit whole rounds, including the normal receive window, or none.
+type probeWindow struct {
+	deadline time.Time
+	done     <-chan struct{}
+}
+
+func (w probeWindow) fits(pause time.Duration) bool {
+	select {
+	case <-w.done:
+		return false
+	default:
+	}
+	// Leave room for the probe fake and the handoff to the game socket.
+	const round = probePkts*probeIv + probeWait + 2*fakeGap
+	return w.deadline.IsZero() || time.Until(w.deadline) >= round+pause
+}
+
+// Only one TTL search can run per cooldown. If the flow needs to be released,
+// the next failed round for the same target can continue with the next TTL.
+type ttlScan struct {
+	target                        *target
+	base, fakeIdx, next, answered int
+	silent                        bool
 }
 
 type prober struct {
@@ -100,7 +126,8 @@ type prober struct {
 	fakeTries    int
 	fakeGood     int
 	ttl          int       // the fake's TTL now: starts at the setting, moves with the DPI
-	searchAfter  time.Time // no TTL search before
+	searchAfter  time.Time // no new TTL search before
+	pendingTTL   *ttlScan
 
 	stat *counters
 }
@@ -145,23 +172,38 @@ func (p *prober) setTTL(n int, why string) {
 // got any answer is taken: a freeze per port is what the port rounds work around, silence is not
 // (Telplus: TTL 5 killed every flow, 3 froze some, and the search kept 5). After a search the
 // next waits two minutes: it spends the probe budget the port rounds need
-func (p *prober) searchTTL(dst netip.AddrPort, t *target, busy func(int) bool, curSilent bool) (int, bool) {
-	if time.Now().Before(p.searchAfter) {
-		return 0, false
-	}
-	p.searchAfter = time.Now().Add(2 * time.Minute)
+func (p *prober) searchTTL(dst netip.AddrPort, t *target, busy func(int) bool, curSilent bool, window probeWindow) (int, bool) {
 	cur := p.fakeTTL()
-	answered := 0
-	for _, ttl := range ttlCandidates(cur, p.cfg.fakeTTL+2) {
-		if !p.budgetTake(1) {
-			break
+	scan := p.pendingTTL
+	if time.Now().Before(p.searchAfter) {
+		if scan == nil || scan.target != t || scan.base != cur || scan.fakeIdx != p.fakeIdx {
+			return 0, false
 		}
-		c := freshPorts(t, 1, busy)
+	} else {
+		if !window.fits(0) {
+			return 0, false
+		}
+		scan = &ttlScan{target: t, base: cur, fakeIdx: p.fakeIdx, silent: curSilent}
+		p.searchAfter = time.Now().Add(2 * time.Minute)
+	}
+	scan.silent = scan.silent && curSilent
+	p.pendingTTL = nil
+	candidates := ttlCandidates(cur, p.cfg.fakeTTL+2)
+	for scan.next < len(candidates) {
+		if !window.fits(0) {
+			p.pendingTTL = scan
+			return 0, false
+		}
+		c := p.probePorts(t, 1, busy)
 		if len(c) == 0 {
-			break
+			p.pendingTTL = scan
+			return 0, false
 		}
+		ttl := candidates[scan.next]
+		scan.next++
 		t.tried[c[0]] = true
-		got, bound := p.probe(dst, c, false, p.fake(), ttl)[c[0]]
+		r, bound := p.probe(dst, c, false, p.fake(), ttl)[c[0]]
+		got := r.got
 		if bound {
 			p.stat.add(&p.stat.tested, 1)
 		}
@@ -170,12 +212,12 @@ func (p *prober) searchTTL(dst netip.AddrPort, t *target, busy func(int) bool, c
 			p.setTTL(ttl, fmt.Sprintf("с ним порт к %s прошёл, с TTL %d годных не было", dst, cur))
 			return c[0], true
 		}
-		if got >= frozenMin && answered == 0 {
-			answered = ttl
+		if got >= frozenMin && scan.answered == 0 {
+			scan.answered = ttl
 		}
 	}
-	if curSilent && answered > 0 {
-		p.setTTL(answered, fmt.Sprintf("с ним %s хотя бы отвечает, с TTL %d — тишина (фейк убивает соединение)", dst, cur))
+	if scan.silent && scan.answered > 0 {
+		p.setTTL(scan.answered, fmt.Sprintf("с ним %s хотя бы отвечает, с TTL %d — тишина (фейк убивает соединение)", dst, cur))
 		return 0, false
 	}
 	logf("TTL фейка: ни один из соседних TTL не дал годного порта к %s", dst)
@@ -236,16 +278,45 @@ func contains(s []int, v int) bool {
 	return false
 }
 
+// Only numbered echo replies show which requests got through. Handshake
+// responses carry no such sequence number and keep their original policy.
+type probeReply struct {
+	got    int
+	echoes qos.Echoes
+}
+
+// Prefer candidates that got past the common stop. Without a positive
+// control, keep the old pass rule instead of forcing an untested port.
+func echoBoundary(res map[int]probeReply) (cutoff, preferBeyond int) {
+	round := make(qos.Round, 0, len(res))
+	best := 0
+	for _, r := range res {
+		round = append(round, r.echoes)
+		if r.got >= probePass {
+			best = max(best, r.echoes.Last())
+		}
+	}
+	cutoff = round.Cutoff()
+	if best > cutoff {
+		preferBeyond = cutoff
+	}
+	return cutoff, preferBeyond
+}
+
+func (r probeReply) passes(preferBeyond int) bool {
+	return r.got >= probePass && (preferBeyond == 0 || r.echoes.Last() > preferBeyond)
+}
+
 // probe sends probePkts packets from each source port to dst and counts replies per port.
 // Ports that cannot be bound (in use, reserved by Windows) are left out of the result.
-func (p *prober) probe(dst netip.AddrPort, ports []int, qos bool, fake []byte, ttl int) map[int]int {
+func (p *prober) probe(dst netip.AddrPort, ports []int, echo bool, fake []byte, ttl int) map[int]probeReply {
 	type sock struct {
-		c    *net.UDPConn
-		port int
-		tag  [2]byte
-		mu   sync.Mutex
-		got  int
-		late bool
+		c          *net.UDPConn
+		port       int
+		tag        [2]byte
+		got        int
+		replies    qos.Echoes
+		incomplete bool
 	}
 	var socks []*sock
 	for _, port := range ports {
@@ -256,6 +327,9 @@ func (p *prober) probe(dst netip.AddrPort, ports []int, qos bool, fake []byte, t
 		s := &sock{c: c, port: port}
 		rand.Read(s.tag[:])
 		socks = append(socks, s)
+	}
+	if len(socks) == 0 {
+		return nil // No socket can receive replies. Do not sleep through an empty round.
 	}
 	faked := false
 	for _, s := range socks {
@@ -286,44 +360,38 @@ func (p *prober) probe(dst netip.AddrPort, ports []int, qos bool, fake []byte, t
 				if from.Addr().Unmap() != dst.Addr() || from.Port() != dst.Port() {
 					continue
 				}
-				if qos && (n < 4 || buf[0] != s.tag[0] || buf[1] != s.tag[1]) {
-					continue
+				if echo {
+					s.replies.Record(s.tag, buf[:n])
+				} else {
+					s.got++
 				}
-				s.mu.Lock()
-				s.got++
-				if qos && binary.BigEndian.Uint16(buf[2:4]) >= 25 {
-					s.late = true
-				}
-				s.mu.Unlock()
 			}
 		}(s)
 	}
 	for i := 0; i < probePkts; i++ {
 		for _, s := range socks {
 			pkt := handshake
-			if qos {
-				pkt = binary.BigEndian.AppendUint16(append([]byte(nil), s.tag[:]...), uint16(i))
-				var r [10]byte
-				rand.Read(r[:])
-				pkt = append(pkt, r[:]...)
-				pkt = append(pkt, 0xaa, 0xaa, 0xaa, 0xaa, 0xbb, 0xbb, 0xbb, 0xbb)
+			if echo {
+				pkt = qos.Packet(s.tag, i)
 			}
-			s.c.WriteToUDPAddrPort(pkt, dst)
+			if _, err := s.c.WriteToUDPAddrPort(pkt, dst); err != nil {
+				s.incomplete = true
+			}
 		}
 		time.Sleep(probeIv)
 	}
 	wg.Wait()
-	res := map[int]int{}
+	res := map[int]probeReply{}
 	for _, s := range socks {
 		s.c.Close()
-		s.mu.Lock()
-		got := s.got
-		if qos && got >= frozenMin && got < probePass && s.late {
-			// Replies past packet 25 prove the flow was not frozen at 25: treat as packet loss, not freeze.
-			got = frozenMin - 1
+		if s.incomplete {
+			continue // a socket error is not evidence against this port
 		}
-		res[s.port] = got
-		s.mu.Unlock()
+		got := s.got
+		if echo {
+			got = qos.Got(s.replies.Result())
+		}
+		res[s.port] = probeReply{got: got, echoes: s.replies}
 	}
 	return res
 }
@@ -359,20 +427,38 @@ func (p *prober) learn(results []int) {
 	}
 }
 
-func (p *prober) budgetTake(n int) bool {
+// Caller holds p.mu. Reduce the number of sockets to fit the remaining
+// budget, never the packet count or the receive window on a socket.
+func (p *prober) probePorts(t *target, want int, busy func(int) bool) []int {
 	if time.Since(p.budgetWindow) >= time.Minute {
 		p.budgetWindow, p.budgetUsed, p.budgetWarned = time.Now(), 0, false
 	}
-	if p.budgetUsed+n > p.cfg.budget {
-		return false
+	left := p.cfg.budget - p.budgetUsed
+	if left <= 0 {
+		if !p.budgetWarned {
+			logf("лимит проверок исчерпан (%d в минуту), новые пробы до следующего окна не отправляю", p.cfg.budget)
+			p.budgetWarned = true
+		}
+		return nil
 	}
-	p.budgetUsed += n
-	return true
+	ports := freshPorts(t, min(want, left), busy)
+	p.budgetUsed += len(ports)
+	return ports
+}
+
+// Lookups for a replacement must neither revive an expired verdict nor
+// create an empty target that would suppress the next preProbe.
+func (p *prober) cachedTarget(dst netip.AddrPort) *target {
+	t := p.targets[dst]
+	if t == nil || time.Since(t.ts) > p.cfg.verdictTTL {
+		return nil
+	}
+	return t
 }
 
 func (p *prober) target(dst netip.AddrPort) *target {
-	t := p.targets[dst]
-	if t == nil || time.Since(t.ts) > p.cfg.verdictTTL {
+	t := p.cachedTarget(dst)
+	if t == nil {
 		m := modeGame
 		if time.Now().Before(p.gameOffUntil) {
 			m = modeQoS
@@ -388,7 +474,7 @@ func (p *prober) target(dst netip.AddrPort) *target {
 
 // refresh makes sure at least `want` good source ports are known for dst; busy tells which
 // ports this PC already uses (they cannot be probed)
-func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool) *target {
+func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool, window probeWindow) *target {
 	t := p.target(dst)
 	if len(t.good) >= want {
 		return t
@@ -409,43 +495,68 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool) *tar
 		return t
 	}
 
-	qos := t.mode == modeQoS
-	n := p.cfg.batch
-	if qos {
-		n = p.qosBatch()
-	}
-	if !p.budgetTake(n) {
-		if !p.budgetWarned {
-			logf("лимит проверок исчерпан (%d в минуту), новые пробы до следующего окна не отправляю", p.cfg.budget)
-			p.budgetWarned = true
+	if pause := time.Until(t.pauseUntil); pause > 0 {
+		if !window.fits(pause) {
+			return t
 		}
+		select {
+		case <-window.done:
+			return t
+		case <-time.After(pause):
+		}
+	}
+	if !window.fits(0) {
 		return t
 	}
-	cand := freshPorts(t, n, busy)
+	echo := t.mode == modeQoS
+	n := p.cfg.batch
+	if echo {
+		n = p.qosBatch()
+	}
+	cand := p.probePorts(t, n, busy)
+	if len(cand) == 0 {
+		return t
+	}
 	pdst := dst
-	if qos {
+	if echo {
 		pdst = netip.AddrPortFrom(dst.Addr(), p.cfg.qosPort)
 	}
 	withFake := p.fakeOn()
 	t0 := time.Now()
-	res := p.probe(pdst, cand, qos, p.fake(), p.fakeTTL())
+	res := p.probe(pdst, cand, echo, p.fake(), p.fakeTTL())
+	if len(res) == 0 {
+		// No port was tested. Leave tried unchanged so pickLocked stops here.
+		return t
+	}
+	// Use only this batch, before selecting any of its ports. The next
+	// destination or a changed path must not inherit this measurement.
+	cutoff, preferBeyond := 0, 0
+	if echo {
+		cutoff, preferBeyond = echoBoundary(res)
+		if cutoff > 0 {
+			logf("эхо %s повторно остановилось после №%d, есть годный порт с ответами дальше границы: %t", pdst, cutoff, preferBeyond != 0)
+		}
+	}
 	var fresh, results []int
 	frozen, limited, silent := 0, 0, 0
 	counts := map[int]bool{}
 	for _, c := range cand {
-		t.tried[c] = true
-		got, ok := res[c]
+		r, ok := res[c]
 		if !ok {
-			continue // not bound: no verdict
+			continue // incomplete probe: no verdict
 		}
+		got := r.got
+		t.tried[c] = true
 		results = append(results, got)
 		counts[got] = true
 		switch {
-		case got >= probePass:
+		case r.passes(preferBeyond):
 			fresh = append(fresh, c)
 		case got == 0:
 			silent++
-		case got >= frozenMin:
+		case echo && qos.IsLossy(r.echoes.Result()):
+			limited++ // answered beyond the suspected cutoff, but too few to select
+		case got >= frozenMin || cutoff != 0 && got == cutoff && r.echoes.Last() == cutoff:
 			frozen++
 		default:
 			limited++
@@ -456,30 +567,32 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool) *tar
 	}
 	// no port passed with the fake two rounds running, frozen or silent (a server that answered
 	// before and went quiet is its pause, not the TTL): the DPI's reach moved, look around
-	if !qos && withFake && len(results) > 0 && len(fresh) == 0 && (frozen > 0 || (!t.answered && silent == len(results))) {
-		if t.badRounds++; t.badRounds >= 2 {
+	if !echo && withFake && len(results) > 0 && len(fresh) == 0 && (frozen > 0 || (!t.answered && silent == len(results))) {
+		t.badRounds++
+		resuming := p.pendingTTL != nil && p.pendingTTL.target == t
+		if (t.badRounds >= 2 || resuming) && window.fits(0) {
 			t.badRounds = 0
-			if port, ok := p.searchTTL(dst, t, busy, frozen == 0); ok {
+			if port, ok := p.searchTTL(dst, t, busy, frozen == 0, window); ok {
 				t.good = append(t.good, portChoice{port, modeGame})
 				t.silentRounds = 0
 			}
 		}
 	} else if len(fresh) > 0 {
+		if p.pendingTTL != nil && p.pendingTTL.target == t {
+			p.pendingTTL = nil
+		}
 		t.badRounds = 0
 	}
 	via := "игровой порт"
-	if qos {
+	if echo {
 		via = "эхо"
 	}
 	logf("проверка %s через %s: годных %d, замерзло %d, мало ответов %d, без ответа %d (%d мс)",
 		dst, via, len(fresh), frozen, limited, silent, time.Since(t0).Milliseconds())
 	p.stat.add(&p.stat.tested, len(results))
 	p.stat.add(&p.stat.good, len(fresh))
-	if !qos && withFake {
+	if !echo && withFake {
 		p.learn(results)
-	}
-	if len(results) == 0 {
-		return t
 	}
 	if silent < len(results) {
 		t.answered = true
@@ -488,19 +601,23 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool) *tar
 	// a server that answered before and now keeps quiet caps handshake replies for our address
 	// for a while (seen: two silent rounds, then a good port). Try again after a pause rather than
 	// handing out untested ports, which then freeze
-	if !qos && silent == len(results) && t.answered {
-		logf("сервер %s замолчал после ответов: похоже, ограничивает частые проверки; пауза и снова", dst)
-		time.Sleep(time.Second)
+	if !echo && silent == len(results) && t.answered {
+		t.pauseUntil = time.Now().Add(time.Second)
+		logf("сервер %s замолчал после ответов: пауза перед следующей проверкой", dst)
 		return t
 	}
 
 	// no reply at all with the fake: maybe it is the fake that gets the flow killed (some ISPs drop
 	// flows once their DPI sees QUIC). One port without it tells this apart from a silent server.
-	if !qos && silent == len(results) && withFake && p.budgetTake(1) {
-		c := freshPorts(t, 1, busy)
+	if !echo && silent == len(results) && withFake && !window.fits(0) {
+		return t // no conclusion about the fake without time for the control
+	}
+	if !echo && silent == len(results) && withFake {
+		c := p.probePorts(t, 1, busy)
 		if len(c) == 1 {
 			t.tried[c[0]] = true
-			got, bound := p.probe(dst, c, false, nil, 0)[c[0]]
+			r, bound := p.probe(dst, c, false, nil, 0)[c[0]]
+			got := r.got
 			if bound {
 				p.stat.add(&p.stat.tested, 1)
 			}
@@ -522,7 +639,7 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool) *tar
 
 	// the server ignores handshakes: fall back to its QoS echo. With the fake a QoS verdict says
 	// nothing about the game flow, so retry the game port once, then go blind.
-	if !qos && silent == len(results) {
+	if !echo && silent == len(results) {
 		if !p.fakeOn() {
 			t.mode = modeQoS
 		} else if t.silentRounds++; t.silentRounds >= 2 {
@@ -534,14 +651,14 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool) *tar
 
 	// every port stopped at the same count: that is the server capping handshake replies for our
 	// address, not the DPI (whose verdict differs per port). Stop handshake probes for a while.
-	if !qos && len(fresh) == 0 && len(results) >= 6 && frozen == len(results) && len(counts) == 1 {
+	if !echo && len(fresh) == 0 && len(results) >= 6 && frozen == len(results) && len(counts) == 1 {
 		p.gameOffUntil = time.Now().Add(limitHoldoff)
 		t.mode = modeQoS
 		if p.fakeOn() {
 			t.mode = modeBlind
 		}
 		logf("сервер ограничивает ответы на рукопожатия, %d мин без таких проверок", int(limitHoldoff.Minutes()))
-		return p.refresh(dst, want, busy)
+		return p.refresh(dst, want, busy, window)
 	}
 	return t
 }
@@ -551,21 +668,20 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool) *tar
 func (p *prober) pick(dst netip.AddrPort, busy func(int) bool) portChoice {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.pickLocked(dst, busy)
+	return p.pickLocked(dst, busy, probeWindow{})
 }
 
-// A queued game flow must not wait behind every other server's probes. Once
-// probing starts it still completes normally, so a timeout cannot create a
-// partial probe verdict or change the fake's TTL from incomplete measurements.
+// Share the original queue deadline with all rounds and nested TTL checks.
+// An admitted probe still completes normally, without a partial verdict.
 func (p *prober) pickBefore(dst netip.AddrPort, busy func(int) bool, deadline time.Time, done <-chan struct{}) portChoice {
 	if !lockBefore(&p.mu, deadline, done) {
 		return portChoice{}
 	}
 	defer p.mu.Unlock()
-	return p.pickLocked(dst, busy)
+	return p.pickLocked(dst, busy, probeWindow{deadline: deadline, done: done})
 }
 
-func (p *prober) pickLocked(dst netip.AddrPort, busy func(int) bool) portChoice {
+func (p *prober) pickLocked(dst netip.AddrPort, busy func(int) bool, window probeWindow) portChoice {
 	for round := 0; round < p.cfg.maxRounds; round++ {
 		used := 0
 		t := p.target(dst)
@@ -576,17 +692,30 @@ func (p *prober) pickLocked(dst netip.AddrPort, busy func(int) bool) portChoice 
 		}
 		previous := t
 		before := len(t.tried)
-		t = p.refresh(dst, used+1+round, busy)
-		for _, g := range t.good {
-			if !busy(g.port) {
-				return g
-			}
+		t = p.refresh(dst, used+1+round, busy, window)
+		if g := t.available(busy); g.port != 0 {
+			return g
 		}
 		if t == previous && len(t.tried) == before {
 			break // no probe could start: another round cannot make progress
 		}
 	}
 	return portChoice{}
+}
+
+// A target may contain mixed results. Prefer a game-port check, then
+// echo, then an untested port. Preserve insertion order within each group.
+func (t *target) available(busy func(int) bool) portChoice {
+	var best portChoice
+	for _, g := range t.good {
+		if (best.port == 0 || g.source < best.source) && !busy(g.port) {
+			best = g
+			if g.source == modeGame {
+				break
+			}
+		}
+	}
+	return best
 }
 
 // drop: a port that froze is no good for dst any more
@@ -610,10 +739,10 @@ func (p *prober) drop(dst netip.AddrPort, port int) {
 func (p *prober) preProbe(dst netip.AddrPort, busy func(int) bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if t := p.targets[dst]; t != nil && time.Since(t.ts) <= p.cfg.verdictTTL {
+	if p.cachedTarget(dst) != nil {
 		return
 	}
-	p.refresh(dst, 1, busy)
+	p.refresh(dst, 1, busy, probeWindow{})
 }
 
 func joinInts(v []int) string {

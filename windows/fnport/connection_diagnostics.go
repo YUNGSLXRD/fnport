@@ -64,12 +64,8 @@ func (r *connectionRouter) reportFailure(udp bool, cause error) {
 	if errors.As(cause, &setup) {
 		detail = setup
 	}
-	if r.transport != nil {
-		select {
-		case <-r.transport.done:
-			detail = &connectionSetupError{stage: "core_exited"}
-		default:
-		}
+	if coreExited(r.transport.Load()) {
+		detail = &connectionSetupError{stage: "core_exited"}
 	}
 	logf("Подключения: %s через %s не установлено (%s); ошибок с предыдущего сообщения: %d", kind, r.settings.Protocol, detail, count)
 }
@@ -102,7 +98,10 @@ func (d *connectionCoreDiagnostic) Write(b []byte) (int, error) {
 		if len(s) > 64 {
 			s = s[len(s)-64:]
 		}
-		d.tail = s
+		if i := strings.LastIndexByte(s, '\n'); i >= 0 {
+			s = s[i+1:]
+		}
+		d.tail = strings.Clone(s)
 	}
 	return len(b), nil
 }

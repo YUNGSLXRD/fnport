@@ -43,6 +43,7 @@ var DNSProviders = map[string]DNSProvider{
 	"cloudflare": {"1.1.1.1", "cloudflare-dns.com", "/dns-query"},
 	"google":     {"8.8.8.8", "dns.google", "/dns-query"},
 	"quad9":      {"9.9.9.9", "dns.quad9.net", "/dns-query"},
+	"yandex":     {"77.88.8.8", "common.dot.dns.yandex.net", "/dns-query"},
 }
 
 // AddressLease tracks an IPv4 address learned from a selected-service DNS reply.
@@ -57,7 +58,7 @@ type AddressLease struct {
 type LeaseCache struct {
 	mu    sync.RWMutex
 	rows  map[string]AddressLease
-	byIP  map[netip.Addr]string
+	byIP  map[netip.Addr]AddressLease
 	dirty bool
 }
 
@@ -80,9 +81,9 @@ func (c *LeaseCache) Learn(service string, wire []byte, now time.Time) []netip.A
 	defer c.mu.Unlock()
 	if c.rows == nil {
 		c.rows = make(map[string]AddressLease)
-		c.byIP = make(map[netip.Addr]string)
+		c.byIP = make(map[netip.Addr]AddressLease)
 	}
-	c.pruneLocked(now)
+	c.pruneLocked(now, nil)
 
 	var added []netip.Addr
 	for _, a := range answers {
@@ -105,6 +106,9 @@ func (c *LeaseCache) Learn(service string, wire []byte, now time.Time) []netip.A
 					c.dirty = true
 				}
 				c.rows[key] = AddressLease{IP: ip, Service: service, Until: until}
+				if c.byIP[ip].Service == service {
+					c.byIP[ip] = c.rows[key]
+				}
 			}
 			continue
 		}
@@ -112,7 +116,7 @@ func (c *LeaseCache) Learn(service string, wire []byte, now time.Time) []netip.A
 			continue
 		}
 		c.rows[key] = AddressLease{IP: ip, Service: service, Until: until}
-		c.byIP[ip] = service
+		c.byIP[ip] = c.rows[key]
 		c.dirty = true
 		added = append(added, ip)
 	}
@@ -127,9 +131,9 @@ func (c *LeaseCache) AddStatic(service string, ips []netip.Addr, ttl time.Durati
 	defer c.mu.Unlock()
 	if c.rows == nil {
 		c.rows = make(map[string]AddressLease)
-		c.byIP = make(map[netip.Addr]string)
+		c.byIP = make(map[netip.Addr]AddressLease)
 	}
-	c.pruneLocked(now)
+	c.pruneLocked(now, nil)
 	var added []netip.Addr
 	for _, ip := range ips {
 		ip = ip.Unmap()
@@ -140,6 +144,9 @@ func (c *LeaseCache) AddStatic(service string, ips []netip.Addr, ttl time.Durati
 		if old, exists := c.rows[key]; exists {
 			if until.After(old.Until) {
 				c.rows[key] = AddressLease{IP: ip, Service: service, Until: until}
+				if c.byIP[ip].Service == service {
+					c.byIP[ip] = c.rows[key]
+				}
 			}
 			continue
 		}
@@ -147,28 +154,36 @@ func (c *LeaseCache) AddStatic(service string, ips []netip.Addr, ttl time.Durati
 			continue
 		}
 		c.rows[key] = AddressLease{IP: ip, Service: service, Until: until}
-		c.byIP[ip] = service
+		c.byIP[ip] = c.rows[key]
 		c.dirty = true
 		added = append(added, ip)
 	}
 	return added
 }
 
-// ServiceOf returns the service ("epic", "discord", "extra") that owns ip, or "".
+// ServiceOf returns a live service for ip, or "" if no lease remains.
 func (c *LeaseCache) ServiceOf(ip netip.Addr) string {
 	if c == nil {
 		return ""
 	}
+	ip = ip.Unmap()
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.byIP[ip.Unmap()]
+	l, ok := c.byIP[ip]
+	c.mu.RUnlock()
+	if !ok || time.Now().Before(l.Until) {
+		return l.Service
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(time.Now(), nil)
+	return c.byIP[ip].Service
 }
 
 // Snapshot returns active leases sorted deterministically and whether the set changed.
 func (c *LeaseCache) Snapshot(now time.Time) ([]AddressLease, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pruneLocked(now)
+	c.pruneLocked(now, nil)
 	out := make([]AddressLease, 0, len(c.rows))
 	for _, l := range c.rows {
 		out = append(out, l)
@@ -191,12 +206,33 @@ func (c *LeaseCache) MarkDirty() {
 	c.mu.Unlock()
 }
 
-func (c *LeaseCache) pruneLocked(now time.Time) {
+// RetainServices drops removed rules without forgetting unrelated live
+// leases. The predicate must not call back into the cache.
+func (c *LeaseCache) RetainServices(keep func(string) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(time.Now(), keep)
+}
+
+func (c *LeaseCache) pruneLocked(now time.Time, keep func(string) bool) {
+	repair := false
 	for key, l := range c.rows {
-		if !l.Until.After(now) {
+		if !l.Until.After(now) || (keep != nil && !keep(l.Service)) {
 			delete(c.rows, key)
-			delete(c.byIP, l.IP)
+			if c.byIP[l.IP].Service == l.Service {
+				delete(c.byIP, l.IP)
+				repair = true
+			}
 			c.dirty = true
+		}
+	}
+	// Several DNS names or services can share a CDN IP. Expiry of one
+	// entry must not make all other live entries for that IP invisible.
+	if repair {
+		for _, l := range c.rows {
+			if _, ok := c.byIP[l.IP]; !ok {
+				c.byIP[l.IP] = l
+			}
 		}
 	}
 }

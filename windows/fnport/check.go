@@ -27,8 +27,18 @@ const (
 )
 
 type cityReplies struct {
-	City    string
-	Replies []int
+	City  string
+	Round qos.Round
+	Fast  qos.Round // first round when a slower comparison was needed
+}
+
+// Compare only trials to this beacon. Keep conflicting rounds inconclusive.
+func (c cityReplies) cutoff() int {
+	n := c.Round.Cutoff()
+	if len(c.Fast) > 0 && c.Fast.Cutoff() != n {
+		return 0
+	}
+	return n
 }
 
 type ttlReplies struct {
@@ -44,16 +54,18 @@ type fakeScan struct {
 
 type checkResult struct {
 	// raw results, for the report
-	Control     []cityReplies
-	Scans       []fakeScan
-	FakeControl []int       // replies from the exact same beacon without the fake
-	FakeCheck   *ttlReplies // no freeze: the fake at the current TTL
-	FakeCity    string      // where the TTL was scanned
-	WorksFrom   int
-	Settings    settings     // what the check ran with
-	Epic        []epicResult // Epic's HTTPS services, straight from this PC
-	EpicWarp    []epicResult // the same through WARP; nil when there was no tunnel
-	Loss        int          // % of packets the line lost to the beacons without a freeze; 0 = none seen
+	Control        []cityReplies
+	Scans          []fakeScan
+	FakeControl    []int       // replies from the exact same beacon without the fake
+	FakeCheck      *ttlReplies // no freeze: the fake at the current TTL
+	FakeCity       string      // where the TTL was scanned
+	WorksFrom      int
+	Settings       settings // what the check ran with
+	Adapter        string   // adapter selected at check time, not when copying the report
+	AdapterWarning string
+	Epic           []epicResult // Epic's HTTPS services without fnport's WARP
+	EpicWarp       []epicResult // the same through WARP; nil when there was no tunnel
+	Loss           int          // % of packets the line lost to the beacons without a freeze; 0 = none seen
 
 	PortKept  string // "yes", "no", "unknown"
 	Freeze    string // "yes", "no", "no_reply", "unclear"
@@ -65,6 +77,7 @@ type checkResult struct {
 }
 
 type checker struct {
+	beacons  sync.Mutex // exclude the dashboard ping while measuring the same beacons
 	mu       sync.Mutex
 	running  bool
 	lines    []string
@@ -112,12 +125,35 @@ func (k *checker) start(cur settings) bool {
 	return true
 }
 
-func fmtReplies(rs []int) string {
+// Show whether a small count means the first N replies or gaps through a
+// later request. Neither pattern identifies the device dropping packets.
+func replyPattern(e qos.Echoes) string {
+	got, last := qos.Got(e.Result()), e.Last()
+	switch {
+	case got == 0 || got == qos.Pkts:
+		return ""
+	case got == last:
+		return fmt.Sprintf("только первые %d", got)
+	default:
+		return fmt.Sprintf("до №%d с пропусками", last)
+	}
+}
+
+func fmtReplies(rs qos.Round) string {
+	if len(rs) == 0 {
+		return "нет измерения"
+	}
 	var p []string
-	for _, r := range rs {
+	for i, r := range rs.Results() {
+		e := rs[i]
 		s := map[string]string{"pass": "проходит", "frozen": "заморозка", "limited": "мало ответов", "silent": "нет ответа"}[qos.Verdict(r)]
-		if qos.IsLossy(r) {
-			s = "потери, не заморозка"
+		if qos.IsShortTail(r) {
+			s = "одинаковый обрыв"
+		} else if qos.IsLossy(r) {
+			s = "ответы с пропусками"
+		}
+		if pattern := replyPattern(e); pattern != "" {
+			s += " (" + pattern + ")"
 		}
 		p = append(p, fmt.Sprintf("%d/%d %s", qos.Got(r), qos.Pkts, s))
 	}
@@ -125,7 +161,7 @@ func fmtReplies(rs []int) string {
 }
 
 func bothBeaconProbesPassed(rs []int) bool {
-	return len(rs) == 2 && qos.Got(rs[0]) >= qos.PassMin && qos.Got(rs[1]) >= qos.PassMin
+	return len(rs) == 2 && qos.Passed(rs[0]) && qos.Passed(rs[1])
 }
 
 // Compare two sockets in each condition on the same beacon. Few or mixed
@@ -143,24 +179,94 @@ func beaconFakeVerdict(control, withFake []int) string {
 	return "unclear"
 }
 
-func (k *checker) probe(host netip.Addr, fake []byte, ttl int) []int {
-	time.Sleep(checkGap)
-	rs, err := qos.Probe(host, 2, fake, ttl)
-	if err != nil {
-		k.say("  ошибка сокета: %v", err)
+// An ambiguous baseline (e.g. 12 and 25) also needs the slow repeat.
+// Keep the existing fake/TTL scan budget and never retry a retry.
+func retryBeacon(rs []int, baseline bool) bool {
+	if len(rs) != 2 {
+		return false
 	}
-	// neither a pass nor a freeze: the beacon may be limiting replies to an address shared by
-	// many people behind the provider's NAT, or just paused. Once more, three times slower; a
-	// freeze still shows, and silence then is real (a fake that kills flows, not a busy beacon)
-	if err == nil && qos.Count(rs, "pass")+qos.Count(rs, "frozen") == 0 {
-		k.say("  (%s; повторяю медленнее)", fmtReplies(rs))
-		time.Sleep(checkGap)
-		if slow, err := qos.ProbeSlow(host, 2, fake, ttl); err == nil {
-			rs = slow
+	if qos.IsShortTail(rs[0]) || qos.IsShortTail(rs[1]) {
+		return baseline
+	}
+	decisive := qos.Count(rs, "pass") + qos.Count(rs, "frozen")
+	return decisive == 0 || baseline && decisive == 1 && qos.Count(rs, "frozen") == 1
+}
+
+// Do not declare a clean path if an apparent cutoff disappeared on fresh
+// ports, or if an answering beacon went silent during the slower round.
+func baselineUnclear(rs, fast []int) bool {
+	if len(rs) != 2 || qos.Count(rs, "limited") > 0 {
+		return true
+	}
+	switch qos.Count(rs, "silent") {
+	case 1:
+		return true
+	case 2:
+		return qos.Count(fast, "silent") < len(fast)
+	}
+	return qos.Count(fast, "frozen") > 0 && qos.Count(rs, "frozen") == 0
+}
+
+// A lone apparent cutoff paired with silence or a low count is insufficient
+// evidence to start a TTL scan. A different beacon may still be conclusive.
+func baselineFreezes(rs []int) int {
+	if len(rs) != 2 || qos.Count(rs, "limited")+qos.Count(rs, "silent") != 0 {
+		return 0
+	}
+	return qos.Count(rs, "frozen")
+}
+
+// A freeze can be measured in one city. A clean verdict needs replies
+// from every tested city, otherwise a single working beacon could change
+// the recommended TTL for a destination that never answered.
+func beaconBaseline(controls []cityReplies) (string, int) {
+	best, worst, frozen := -1, -1, 0
+	unclear, silent := false, false
+	for i, c := range controls {
+		rs := c.Round.Results()
+		if f := baselineFreezes(rs); f > frozen {
+			frozen, worst = f, i
+		}
+		if baselineUnclear(rs, c.Fast.Results()) || c.Fast.Cutoff() >= qos.PassMin {
+			unclear = true
+		}
+		if len(rs) == 2 && qos.Count(rs, "silent") == 2 {
+			silent = true
+			continue
+		}
+		if best < 0 || (!bothBeaconProbesPassed(controls[best].Round.Results()) && bothBeaconProbesPassed(rs)) {
+			best = i
 		}
 	}
+	switch {
+	case frozen > 0:
+		return "yes", worst
+	case best < 0 && !unclear:
+		return "no_reply", -1
+	case unclear || silent:
+		return "unclear", -1
+	default:
+		return "no", best
+	}
+}
+
+// Return the round used for decisions and, on a retry, the original round.
+func (k *checker) probe(host netip.Addr, fake []byte, ttl int) (qos.Round, qos.Round) {
+	var fast qos.Round
+	time.Sleep(checkGap)
+	rs, err := qos.Probe(host, 2, fake, ttl)
+	if err == nil && retryBeacon(rs.Results(), fake == nil) {
+		k.say("  %s (%s, повторяю медленнее)", geo.CityRU(host), fmtReplies(rs))
+		time.Sleep(checkGap)
+		fast = rs
+		rs, err = qos.ProbeSlow(host, 2, fake, ttl)
+	}
+	if err != nil {
+		k.say("  ошибка сокета: %s", maskAddresses(err.Error()))
+		return nil, fast
+	}
 	changes.Add(1)
-	return rs
+	return rs, fast
 }
 
 // warpForCheck: the tunnel fnport runs, or, with WARP set up and fnport off, one brought up for
@@ -198,42 +304,50 @@ func (k *checker) run(cur settings) *checkResult {
 		}
 	}()
 	r := &checkResult{PortKept: "unknown", Settings: cur}
-	usePhysical(cur.Adapter)
+	info, err := usePhysical(cur.Adapter)
+	if err != nil {
+		r.AdapterWarning = "Не удалось определить адаптер для проверки. Маршрут до Epic неизвестен."
+	} else {
+		r.Adapter = maskAddresses(info.Alias)
+		if info.Tunnel {
+			r.AdapterWarning = "Выбранный адаптер похож на VPN. Проверка не показывает, как Epic работает без него."
+		}
+	}
+	if r.AdapterWarning != "" {
+		k.say("%s", r.AdapterWarning)
+	}
 
 	k.say("Сохраняет ли роутер исходящий порт…")
 	r.PortKept = checkPortKept(k)
-	r.Epic, r.EpicWarp = checkEpic(k, k.warpForCheck(cur))
+	r.Epic, r.EpicWarp = checkEpic(k, k.warpForCheck(cur), r.epicPath())
 
+	k.beacons.Lock()
+	defer k.beacons.Unlock()
 	bs := resolveBeacons()
 	if len(bs) == 0 {
 		r.Freeze = "no_reply"
 		return finish(r, cur)
 	}
-	k.say("Заморозка у провайдера: по 2 пробы без фейка на маяк Epic")
-	var host netip.Addr
-	worst, limited := 0, false
-	beacon := -1
-	for i, b := range bs {
-		rs := k.probe(b, nil, 0)
-		k.say("  %s: %s", geo.CityRU(b), fmtReplies(rs))
-		r.Control = append(r.Control, cityReplies{geo.CityRU(b), rs})
+	k.say("Проверка маяков Epic. По две пробы без фейка для каждого города")
+	for _, b := range bs {
+		round, fast := k.probe(b, nil, 0)
+		k.say("  %s: %s", geo.CityRU(b), fmtReplies(round))
+		control := cityReplies{City: geo.CityRU(b), Round: round, Fast: fast}
+		r.Control = append(r.Control, control)
+		rs := round.Results()
 		for _, x := range rs {
 			if qos.IsLossy(x) {
 				r.Loss = max(r.Loss, (qos.Pkts-qos.Got(x))*100/qos.Pkts)
 			}
 		}
-		if qos.Count(rs, "silent") < len(rs) && (beacon < 0 ||
-			(!bothBeaconProbesPassed(r.Control[beacon].Replies) && bothBeaconProbesPassed(rs))) {
-			beacon = i
-		}
-		if qos.Count(rs, "limited") > 0 {
-			limited = true
-		}
-		if f := qos.Count(rs, "frozen"); f > worst {
-			worst, host = f, b
-		}
 	}
-	all := fakes.List(fakesDir())
+	verdict, beacon := beaconBaseline(r.Control)
+	r.Freeze = verdict
+	if beacon < 0 {
+		return finish(r, cur)
+	}
+	host := bs[beacon]
+	all := availableFakes(fakesDir(), cur.Fake)
 	fakeData := func(name string) []byte {
 		for _, f := range all {
 			if f.Name == name {
@@ -242,15 +356,7 @@ func (k *checker) run(cur settings) *checkResult {
 		}
 		return nil
 	}
-	switch {
-	case beacon < 0:
-		r.Freeze = "no_reply"
-		return finish(r, cur)
-	case worst == 0 && limited:
-		r.Freeze = "unclear"
-		return finish(r, cur)
-	case worst == 0:
-		r.Freeze = "no"
+	if r.Freeze == "no" {
 		// nothing freezes on the beacons: only make sure the fake at the current TTL does not kill
 		// flows. With the fake off, the default one: game servers may freeze all the same, and
 		// a fake that does no harm is better on
@@ -261,10 +367,11 @@ func (k *checker) run(cur settings) *checkResult {
 		if d := fakeData(name); d != nil {
 			r.FakeFile = name
 			k.say("Заморозки нет. Не ломает ли фейк %s соединения (TTL %d):", fakes.Label(name), cur.FakeTTL)
-			r.FakeControl = r.Control[beacon].Replies
+			r.FakeControl = r.Control[beacon].Round.Results()
 			r.FakeCity = r.Control[beacon].City
-			rs := k.probe(bs[beacon], d, cur.FakeTTL)
-			k.say("  %s: %s", r.FakeCity, fmtReplies(rs))
+			round, _ := k.probe(host, d, cur.FakeTTL)
+			k.say("  %s: %s", r.FakeCity, fmtReplies(round))
+			rs := round.Results()
 			r.FakeCheck = &ttlReplies{cur.FakeTTL, rs}
 			r.Fake = beaconFakeVerdict(r.FakeControl, rs)
 			if r.Fake == "kills" {
@@ -274,14 +381,15 @@ func (k *checker) run(cur settings) *checkResult {
 				scan := fakeScan{Fake: name}
 				for t := cur.FakeTTL - 1; t >= 1; t-- {
 					k.say("  ниже, TTL %d:", t)
-					rs := k.probe(bs[beacon], d, t)
-					k.say("  %s: %s", r.FakeCity, fmtReplies(rs))
+					round, _ := k.probe(host, d, t)
+					k.say("  %s: %s", r.FakeCity, fmtReplies(round))
+					rs := round.Results()
 					scan.Steps = append(scan.Steps, ttlReplies{t, rs})
 					switch beaconFakeVerdict(r.FakeControl, rs) {
 					case "harmless":
-						more := k.probe(bs[beacon], d, t)
+						more, _ := k.probe(host, d, t)
 						k.say("  подтверждение TTL %d: %s", t, fmtReplies(more))
-						all := append(append([]int(nil), rs...), more...)
+						all := append(append([]int(nil), rs...), more.Results()...)
 						scan.Steps[len(scan.Steps)-1].Replies = all
 						if fullCheckTTL(all) {
 							r.Fake, r.TTL = "lower", t
@@ -300,8 +408,7 @@ func (k *checker) run(cur settings) *checkResult {
 		}
 		return finish(r, cur)
 	}
-	r.Freeze = "yes"
-	r.FakeCity = geo.CityRU(host)
+	r.FakeCity = r.Control[beacon].City
 
 	// the fake in use first (or the default), then up to two spares on a shorter TTL range
 	order := []string{cur.Fake}
@@ -351,13 +458,13 @@ func (k *checker) run(cur settings) *checkResult {
 func (k *checker) scanTTL(host netip.Addr, fake []byte, lo, hi, current int, preserve bool, scan *fakeScan) (string, int, int) {
 	return selectCheckTTL(lo, hi, current, preserve, scan, func(ttl int) []int {
 		if ttl == 0 {
-			rs := k.probe(host, nil, 0)
+			rs, _ := k.probe(host, nil, 0)
 			k.say("  контроль без фейка после тишины: %s", fmtReplies(rs))
-			return rs
+			return rs.Results()
 		}
-		rs := k.probe(host, fake, ttl)
+		rs, _ := k.probe(host, fake, ttl)
 		k.say("  TTL %d: %s", ttl, fmtReplies(rs))
-		return rs
+		return rs.Results()
 	})
 }
 
@@ -416,6 +523,13 @@ func checkPortKept(k *checker) string {
 	return "unknown"
 }
 
+func (r *checkResult) epicPath() string {
+	if r.AdapterWarning != "" {
+		return "без встроенного WARP"
+	}
+	return "напрямую"
+}
+
 // finish writes the summary and what "Apply" would set. A changed port alone decides nothing:
 // the fake goes out of the same socket as the game, so it still lifts the freeze if the check saw
 // it do so from this PC, through every router and the ISP's NAT on the way
@@ -423,14 +537,24 @@ func finish(r *checkResult, cur settings) *checkResult {
 	add := func(s string) { r.Summary = append(r.Summary, s) }
 	rec := cur
 	defer func() {
-		if blocked := epicBlocked(r.Epic); len(blocked) > 0 {
-			add(fmt.Sprintf("Сервисы Epic напрямую не открываются (%s): если не получается войти или скачать "+
-				"обновление, причина может быть в этом.", strings.Join(blocked, ", ")))
-		} else if len(r.Epic) > 0 {
-			add("Сервисы Epic напрямую открываются.")
+		if r.AdapterWarning != "" {
+			add(r.AdapterWarning)
 		}
-		if v := warpVerdict(r.Epic, r.EpicWarp); v != "" {
-			add(v)
+		if blocked := epicBlocked(r.Epic); len(blocked) > 0 {
+			add(fmt.Sprintf("Сервисы Epic %s не открываются (%s). Это может мешать входу или загрузке обновления.", r.epicPath(), strings.Join(blocked, ", ")))
+		} else if len(r.Epic) > 0 {
+			add("Сервисы Epic " + r.epicPath() + " открываются.")
+		}
+		if r.AdapterWarning == "" {
+			if v := warpVerdict(r.Epic, r.EpicWarp); v != "" {
+				add(v)
+			}
+		} else if len(r.EpicWarp) > 0 {
+			if blocked := epicBlocked(r.EpicWarp); len(blocked) > 0 {
+				add("Через встроенный WARP не открываются " + strings.Join(blocked, ", ") + ".")
+			} else {
+				add("Через встроенный WARP сервисы Epic открываются.")
+			}
 		}
 		if rec.Fake != cur.Fake || rec.FakeTTL != cur.FakeTTL {
 			r.Recommend = &rec
@@ -440,6 +564,14 @@ func finish(r *checkResult, cur settings) *checkResult {
 			add("Проверка не предложила менять фейк и TTL. Следующий шаг: включите fnport и попробуйте найти матч.")
 		}
 	}()
+	for _, c := range r.Control {
+		if r.Freeze == "unclear" && len(c.Round) == 2 && c.Round[0] == 0 && c.Round[1] == 0 {
+			add(fmt.Sprintf("Маяк %s не ответил ни на одну из двух итоговых проб.", c.City))
+		}
+		if n := c.cutoff(); n != 0 {
+			add(fmt.Sprintf("Маяк %s в нескольких пробах ответил только на первые %d пакетов из %d.", c.City, n, qos.Pkts))
+		}
+	}
 	if r.Loss > 0 {
 		// seen at SkyNet over Wi-Fi: 23 of 30 everywhere, with and without the fake, at any TTL
 		add(fmt.Sprintf("В пробах маяка пропущено до %d%% ответов, в том числе были ответы после 25-го пакета. "+
@@ -467,7 +599,7 @@ func finish(r *checkResult, cur settings) *checkResult {
 	case "no_reply":
 		add("Маяки Epic не ответили: проверить заморозку не удалось.")
 	case "unclear":
-		add("Ответов мало (эхо Epic ограничивает или связь теряет пакеты): попробуйте позже.")
+		add("Ответов маяков недостаточно для вывода. Настройки остаются прежними. Повторите проверку позже.")
 	case "no":
 		// seen in a club: beacons 30/30, a game server in the same city froze two ports of four
 		add("На маяках Epic заморозки сейчас нет. Подключение к игровому серверу проверяется при входе в матч.")
@@ -490,7 +622,7 @@ func finish(r *checkResult, cur settings) *checkResult {
 			rec.Fake = r.FakeFile
 		}
 	case "yes":
-		add("Заморозка у провайдера есть.")
+		add("В пробах маяка Epic ответы прекращались. По этой проверке нельзя установить, где именно.")
 		switch r.Fake {
 		case "works":
 			add(fmt.Sprintf("При TTL %d с фейком %s прошли две полные серии проб. Это рекомендация для маяка, не гарантия входа в матч.", r.TTL, fakes.Label(r.FakeFile)))

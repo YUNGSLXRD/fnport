@@ -30,6 +30,8 @@ import (
 // connection on the server's behalf and joins it to an ordinary connection of this PC.
 
 type tcpRelay struct {
+	fortniteRoutes *fortniteRoutes
+
 	connection *connectionRouter
 	dns        *winDNSBroker
 	captureAll bool
@@ -123,10 +125,7 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 	}
 
 	if t.connection != nil && (t.connection.settings.Enabled || t.connection.trace != nil) {
-		svc := ""
-		if t.connection.leases != nil {
-			svc = t.connection.leases.ServiceOf(dst.Addr())
-		}
+		svc := t.connection.serviceOf(dst.Addr())
 		if dst.Port() == 443 || svc != "" || t.epicIP(dst.Addr()) || t.connection.trace != nil {
 			t.acceptSplit(r, dst)
 			return
@@ -206,7 +205,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 
 	src := netip.AddrPortFrom(netip.AddrFrom4(id.RemoteAddress.As4()), id.RemotePort)
 	var owner wnet.ProcessOwner
-	isEpicConn := false
+	isEpicConn, preferIsland := false, false
 	useNonWarpTunnel := false
 
 	if t.connection != nil && (t.connection.settings.Enabled || t.connection.trace != nil) {
@@ -216,15 +215,13 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 			owner = t.connection.owner(6, src, dst)
 		}
 		if cs.Enabled {
-			svc := ""
-			if t.connection.leases != nil {
-				svc = t.connection.leases.ServiceOf(dst.Addr())
-			}
+			svc := t.connection.serviceOf(dst.Addr())
 			isDiscord := cs.Discord && (vpn.MatchDomain(name, vpn.DiscordDomains) || (name == "" && svc == "discord") ||
 				selectedProcess(owner.Name, []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"}))
-			isExtra := vpn.MatchDomain(name, cs.Domains) || (name == "" && svc == "extra")
+			isExtra := vpn.MatchDomain(name, t.connection.domainNames()) || (name == "" && svc == "extra")
 			isProc := selectedProcess(owner.Name, cs.Processes)
-			isEpicConn = cs.Epic && (vpn.MatchEpic(name, nil) || (name == "" && (svc == "epic" || t.epicIP(dst.Addr()))))
+			preferIsland = cs.preferIslandTunnel(name)
+			isEpicConn = preferIsland || (cs.Epic && (vpn.MatchEpic(name, nil) || (name == "" && (svc == "epic" || t.epicIP(dst.Addr())))))
 
 			if (isDiscord || isExtra || isProc) && !isEpicConn {
 				ctx, cancel := connectionContext(t.ctx)
@@ -236,6 +233,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 					t.connection.reportFailure(false, err)
 					return
 				}
+				t.fortniteRoutes.open(name, cs.Protocol, flowStarted)
 				if t.connection.trace != nil {
 					var finish func()
 					out, finish = t.connection.trace.tcpConn(out, src, dst, name, cs.Protocol, flowStarted, 0)
@@ -272,16 +270,13 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	listed := isEpicConn || t.warpName(name) || (name == "" && t.epicIP(dst.Addr()))
 	epic := listed
 	viaTunnel := false
-	tunnelLabel := "WARP"
-	if useNonWarpTunnel {
-		tunnelLabel = vpn.ProtocolLabel(t.connection.settings.Protocol)
-	}
+	tunnelLabel := t.epicTunnelLabel()
 	var cut atomic.Bool
 	if listed && t.warpBadRecently(shown) {
 		listed = false
 	}
 	if listed {
-		viaTunnel = t.always.Load() || t.blockedRecently(shown)
+		viaTunnel = preferIsland || t.always.Load() || t.blockedRecently(shown)
 		if !viaTunnel {
 			if out, first = tryDirect(dst, hello); out != nil {
 				sent = len(hello) > 0
@@ -344,6 +339,9 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 			}
 		}
 	}
+	// A WARP handle can survive a failed dial. Only a connection opened
+	// before the direct fallback actually used the selected tunnel.
+	tunnelActive := viaTunnel && out != nil
 	if out == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		c, err := wnet.DialTCP(ctx, dst)
@@ -355,16 +353,16 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 		}
 		out = c
 	}
-	tunnelActive := viaTunnel && (w != nil || (useNonWarpTunnel && counted != nil))
-	if t.connection != nil && t.connection.trace != nil {
-		route := "direct"
-		if tunnelActive {
-			if useNonWarpTunnel {
-				route = t.connection.settings.Protocol
-			} else {
-				route = "warp"
-			}
+	route := "direct"
+	if tunnelActive {
+		if useNonWarpTunnel {
+			route = t.connection.settings.Protocol
+		} else {
+			route = "warp"
 		}
+	}
+	serviceConn := t.fortniteRoutes.open(name, route, flowStarted)
+	if t.connection != nil && t.connection.trace != nil {
 		var finish func()
 		out, finish = t.connection.trace.tcpConn(out, src, dst, name, route, flowStarted, len(first))
 		defer finish()
@@ -467,6 +465,10 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 			got = counted.n.Load()
 		}
 		t.note(shown, tunnelActive, got, cut.Load())
+		if got >= 0 {
+			// tryDirect read the first TLS bytes before wrapping the socket.
+			t.fortniteRoutes.finish(serviceConn, got+int64(len(first)), cut.Load())
+		}
 	}
 	if listed && !viaTunnel {
 		return
@@ -512,6 +514,13 @@ func (t *tcpRelay) note(name string, viaWarp bool, got int64, cut bool) {
 	}
 }
 
+func (t *tcpRelay) epicTunnelLabel() string {
+	if t.connection != nil && t.connection.settings.Enabled && t.connection.settings.Protocol != "" {
+		return vpn.ProtocolLabel(t.connection.settings.Protocol)
+	}
+	return "WARP"
+}
+
 // statsSummary: one line on how Epic's names went since the last call, busiest first; "" when
 // none came. In the log every 2 minutes: at an error in the game it shows whether the site went
 // through WARP or directly, and whether it got anything
@@ -534,12 +543,13 @@ func (t *tcpRelay) statsSummary() string {
 		}
 		return names[i] < names[j]
 	})
+	tunnelLabel := t.epicTunnelLabel()
 	var parts []string
 	for _, n := range names {
 		st := m[n]
 		var p []string
 		if st.warp > 0 {
-			p = append(p, fmt.Sprintf("WARP %d", st.warp))
+			p = append(p, fmt.Sprintf("%s %d", tunnelLabel, st.warp))
 		}
 		if st.direct > 0 {
 			p = append(p, fmt.Sprintf("напрямую %d", st.direct))
@@ -562,7 +572,7 @@ func (t *tcpRelay) statsSummary() string {
 // request from WARP's addresses (Fortnite's content keys failed through it at home)
 func (t *tcpRelay) markWarpBad(name, why string) {
 	if _, dup := t.warpBad.Swap(name, time.Now()); !dup {
-		logf("WARP: %s через WARP %s, хотя туннель работает — 10 минут напрямую", maskAddresses(name), why)
+		logf("%s: %s %s. Для этого адреса 10 минут напрямую", t.epicTunnelLabel(), maskAddresses(name), why)
 	}
 }
 
@@ -578,7 +588,7 @@ func (t *tcpRelay) warpBadRecently(name string) bool {
 // WARP for days
 func (t *tcpRelay) markBlocked(name, why string) {
 	if _, dup := t.blocked.Load(name); !dup {
-		logf("WARP: %s %s", maskAddresses(name), why)
+		logf("%s: %s %s", t.epicTunnelLabel(), maskAddresses(name), why)
 	}
 	t.blocked.Store(name, time.Now())
 	n := 0
@@ -587,10 +597,10 @@ func (t *tcpRelay) markBlocked(name, why string) {
 		if t.connection != nil {
 			t.connection.always.Store(true)
 		}
-		logf("WARP: сервисы Epic напрямую замерзают — всё из списка теперь через WARP")
+		logf("Сервисы Epic напрямую замерзают. Сначала пробую %s", t.epicTunnelLabel())
 	}
 	if n >= 2 && !t.remembered.Swap(true) {
-		logf("WARP: напрямую замерзло уже %d сайта Epic — сеть запомнена на 3 дня", n)
+		logf("%s: число зависших напрямую сайтов Epic — %d. Сеть запомнена на 3 дня", t.epicTunnelLabel(), n)
 		rememberNetworkFreezes()
 	}
 }
@@ -774,14 +784,20 @@ func (t *tcpRelay) close() {
 		if t.connection.cancel != nil {
 			t.connection.cancel()
 		}
+		if w := t.connection.watch; w != nil {
+			<-w.done
+			if w.draining != nil {
+				w.draining.close()
+			}
+		}
 		if t.connection.trace != nil {
 			t.connection.trace.close()
 		}
 		if t.connection.native != nil {
 			t.connection.native.close()
 		}
-		if t.connection.transport != nil {
-			t.connection.transport.close()
+		if tr := t.connection.transport.Load(); tr != nil {
+			tr.close()
 		}
 	}
 	t.cancel()

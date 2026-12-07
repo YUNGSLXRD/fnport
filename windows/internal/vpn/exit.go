@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -278,16 +279,65 @@ type ExitReport struct {
 	ServerPing  time.Duration
 }
 
-// TraceExit queries https://1.1.1.1/cdn-cgi/trace over the provided tunnel dialer.
-func TraceExit(ctx context.Context, dial func(context.Context, string) (net.Conn, error)) (ExitReport, error) {
-	return traceExitInternal(ctx, dial, false)
+const (
+	ExitProbeDNS      = "dns"
+	ExitProbeTCP      = "tcp"
+	ExitProbeTLS      = "tls"
+	ExitProbeHTTP     = "http"
+	ExitProbeResponse = "response"
+)
+
+// ExitProbeError reports a fixed stage without including the callback's diagnostic text.
+type ExitProbeError struct {
+	Stage string
+	cause error
 }
 
-func traceExitInternal(ctx context.Context, dial func(context.Context, string) (net.Conn, error), preferLocCountry bool) (ExitReport, error) {
-	started := time.Now()
-	raw, err := dial(ctx, "1.1.1.1:443")
+func (e *ExitProbeError) Error() string { return "exit_probe_" + e.Stage }
+func (e *ExitProbeError) Unwrap() error { return e.cause }
+
+type exitProbeTarget struct {
+	host, serverName, path, accept string
+	parse                          func([]byte) (ExitReport, bool)
+}
+
+func traceExitTarget(preferLocCountry bool) exitProbeTarget {
+	return exitProbeTarget{
+		host: "1.1.1.1", serverName: "one.one.one.one", path: "/cdn-cgi/trace", accept: "text/plain",
+		parse: func(body []byte) (ExitReport, bool) { return parseTraceExit(body, preferLocCountry) },
+	}
+}
+
+// TraceExit queries https://1.1.1.1/cdn-cgi/trace over the provided tunnel dialer.
+func TraceExit(ctx context.Context, dial func(context.Context, string) (net.Conn, error)) (ExitReport, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+	}
+	report, err := traceExitTarget(false).probe(ctx, func(ctx context.Context, host string, _ uint16) (net.Conn, error) {
+		return dial(ctx, net.JoinHostPort(host, "443"))
+	}, nil)
 	if err != nil {
-		return ExitReport{}, errors.New("exit_dial_failed")
+		return ExitReport{}, err
+	}
+	return report, nil
+}
+
+func (target exitProbeTarget) probe(
+	ctx context.Context,
+	dialHost func(context.Context, string, uint16) (net.Conn, error),
+	roots *x509.CertPool,
+) (ExitReport, *ExitProbeError) {
+	started := time.Now()
+	raw, err := dialHost(ctx, target.host, 443)
+	if err != nil {
+		stage := ExitProbeTCP
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			stage = ExitProbeDNS
+		}
+		return ExitReport{}, &ExitProbeError{Stage: stage, cause: err}
 	}
 	defer raw.Close()
 	rtt := time.Since(started)
@@ -295,146 +345,162 @@ func traceExitInternal(ctx context.Context, dial func(context.Context, string) (
 	defer stop()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = raw.SetDeadline(deadline)
-	} else {
-		_ = raw.SetDeadline(time.Now().Add(8 * time.Second))
 	}
-	tc := tls.Client(raw, &tls.Config{ServerName: "one.one.one.one", MinVersion: tls.VersionTLS12})
+
+	tc := tls.Client(raw, &tls.Config{ServerName: target.serverName, RootCAs: roots, MinVersion: tls.VersionTLS12})
 	if err := tc.HandshakeContext(ctx); err != nil {
-		return ExitReport{}, errors.New("exit_tls_failed")
+		return ExitReport{}, &ExitProbeError{Stage: ExitProbeTLS}
 	}
-	if _, err := io.WriteString(tc, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n"); err != nil {
-		return ExitReport{}, errors.New("exit_write_failed")
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: curl/8.5.0\r\nAccept: %s\r\nConnection: close\r\n\r\n", target.path, target.serverName, target.accept)
+	if _, err := io.WriteString(tc, req); err != nil {
+		return ExitReport{}, &ExitProbeError{Stage: ExitProbeHTTP}
 	}
-	body, _ := io.ReadAll(io.LimitReader(tc, 8192))
+	wire := &io.LimitedReader{R: tc, N: 32<<10 + 1}
+	resp, err := http.ReadResponse(bufio.NewReader(wire), nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return ExitReport{}, &ExitProbeError{Stage: ExitProbeHTTP}
+	}
+
+	const maxBody = 16 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil || len(body) > maxBody || wire.N == 0 {
+		return ExitReport{}, &ExitProbeError{Stage: ExitProbeResponse}
+	}
+	report, ok := target.parse(body)
+	if !ok {
+		return ExitReport{}, &ExitProbeError{Stage: ExitProbeResponse}
+	}
+	report.RTT = rtt
+	return report, nil
+}
+
+func parseTraceExit(body []byte, preferLocCountry bool) (ExitReport, bool) {
 	kv := make(map[string]string)
-	for _, line := range strings.Split(string(body), "\n") {
-		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
-			kv[k] = v
+	for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if _, seen := kv[key]; !ok || key == "" || key == "error" || seen {
+			return ExitReport{}, false
 		}
+		kv[key] = value
 	}
-	colo := kv["colo"]
-	if colo == "" && kv["loc"] == "" {
-		return ExitReport{}, errors.New("exit_trace_incomplete")
+	address := exitAddress(kv["ip"])
+	colo := exitCode(kv["colo"], 3)
+	location := exitCode(kv["loc"], 2)
+	if address == "" || (colo == "" && (location == "" || location == "XX")) {
+		return ExitReport{}, false
 	}
-	var country string
-	if preferLocCountry && kv["loc"] != "" && kv["loc"] != "XX" {
-		country = strings.ToUpper(kv["loc"])
-	} else {
-		country = ColoCountry[colo]
-		if country == "" {
-			country = strings.ToUpper(kv["loc"])
-		}
+	country := ColoCountry[colo]
+	if country == "" || (preferLocCountry && location != "" && location != "XX") {
+		country = location
 	}
-	var ipStr string
-	if ip, err := netip.ParseAddr(kv["ip"]); err == nil {
-		ipStr = ip.String()
-	}
-	return ExitReport{Colo: colo, Country: country, Address: ipStr, RTT: rtt}, nil
+	return ExitReport{Colo: colo, Country: country, Address: address}, true
 }
 
-func fetchHTTPSJSON(
-	parent context.Context,
-	dialHost func(ctx context.Context, host string, port uint16) (net.Conn, error),
-	host, reqPath string,
-) ([]byte, time.Duration, error) {
-	ctx, cancel := context.WithTimeout(parent, 4500*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	raw, err := dialHost(ctx, host, 443)
-	if err != nil {
-		return nil, 0, err
+func parseGeoExit(body []byte, hasCountryName bool) (ExitReport, bool) {
+	var res struct {
+		Success     *bool            `json:"success"`
+		Error       *json.RawMessage `json:"error"`
+		IP          string           `json:"ip"`
+		CountryCode string           `json:"country_code"`
+		Country     string           `json:"country"`
+		City        string           `json:"city"`
 	}
-	defer raw.Close()
-	rtt := time.Since(started)
-	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
-	defer stop()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = raw.SetDeadline(dl)
+	if json.Unmarshal(body, &res) != nil || res.Error != nil || (res.Success != nil && !*res.Success) {
+		return ExitReport{}, false
 	}
-	tc := tls.Client(raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-	if err := tc.HandshakeContext(ctx); err != nil {
-		return nil, 0, err
+	country, countryName := res.Country, ""
+	if hasCountryName {
+		country, countryName = res.CountryCode, strings.TrimSpace(res.Country)
 	}
-	reqStr := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: curl/8.5.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n", reqPath, host)
-	if _, err := io.WriteString(tc, reqStr); err != nil {
-		return nil, 0, err
+	address, country := exitAddress(res.IP), exitCode(country, 2)
+	if address == "" || country == "" || country == "XX" {
+		return ExitReport{}, false
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(tc, 32768)), nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, 0, errors.New("geoip_bad_status")
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16384))
-	if err != nil {
-		return nil, 0, err
-	}
-	return body, rtt, nil
+	return ExitReport{Country: country, CountryName: countryName, City: TranslateCity(res.City), Address: address}, true
 }
 
-// ProbeVPNExit resolves the VPN exit IP's country and city once via GeoIP (ipwho.is -> ipinfo.io -> Cloudflare trace).
+func exitAddress(value string) string {
+	address, err := netip.ParseAddr(strings.TrimSpace(value))
+	if err != nil || address.Zone() != "" {
+		return ""
+	}
+	ip := address.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return ""
+	}
+	return address.String()
+}
+
+func exitCode(value string, length int) string {
+	code := strings.ToUpper(strings.TrimSpace(value))
+	if len(code) != length {
+		return ""
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < 'A' || code[i] > 'Z' {
+			return ""
+		}
+	}
+	return code
+}
+
+// ProbeVPNExit observes the VPN exit over HTTPS, trying two GeoIP providers and an IP-only trace.
+// dialHost must respect its context. On total failure, the error reports the furthest stage reached;
+// errors.Is and errors.As can inspect the dial failures from all attempts.
 func ProbeVPNExit(
 	ctx context.Context,
-	dialHost func(ctx context.Context, host string, port uint16) (net.Conn, error),
+	dialHost func(context.Context, string, uint16) (net.Conn, error),
 ) (ExitReport, error) {
-	if body, rtt, err := fetchHTTPSJSON(ctx, dialHost, "ipwho.is", "/?fields=success,ip,country_code,country,city&lang=ru"); err == nil {
-		var res struct {
-			Success     *bool  `json:"success"`
-			IP          string `json:"ip"`
-			CountryCode string `json:"country_code"`
-			Country     string `json:"country"`
-			City        string `json:"city"`
+	return probeVPNExit(ctx, dialHost, nil)
+}
+
+func probeVPNExit(
+	ctx context.Context,
+	dialHost func(context.Context, string, uint16) (net.Conn, error),
+	roots *x509.CertPool,
+) (ExitReport, error) {
+	ctx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+
+	targets := [...]exitProbeTarget{
+		{
+			host: "ipwho.is", serverName: "ipwho.is", path: "/?fields=success,ip,country_code,country,city&lang=ru", accept: "application/json",
+			parse: func(body []byte) (ExitReport, bool) { return parseGeoExit(body, true) },
+		},
+		{
+			host: "ipinfo.io", serverName: "ipinfo.io", path: "/json", accept: "application/json",
+			parse: func(body []byte) (ExitReport, bool) { return parseGeoExit(body, false) },
+		},
+		traceExitTarget(true),
+	}
+	stages := [...]string{ExitProbeDNS, ExitProbeTCP, ExitProbeTLS, ExitProbeHTTP, ExitProbeResponse}
+	stage := ExitProbeTCP
+	furthest := -1
+	var failures []error
+	for i, target := range targets {
+		if ctx.Err() != nil {
+			failures = append(failures, ctx.Err())
+			break
 		}
-		if json.Unmarshal(body, &res) == nil && (res.Success == nil || *res.Success) && len(strings.TrimSpace(res.CountryCode)) == 2 {
-			var ipStr string
-			if ip, e := netip.ParseAddr(strings.TrimSpace(res.IP)); e == nil {
-				ipStr = ip.String()
+
+		// Share the remaining budget equally, reserving time for the IP-only fallback.
+		attempt, cancelAttempt := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(targets)-i))
+		report, err := target.probe(attempt, dialHost, roots)
+		cancelAttempt()
+		if err == nil {
+			return report, nil
+		}
+		failures = append(failures, err)
+		for j := furthest + 1; j < len(stages); j++ {
+			if err.Stage == stages[j] {
+				furthest = j
+				stage = err.Stage
+				break
 			}
-			cc := strings.ToUpper(strings.TrimSpace(res.CountryCode))
-			return ExitReport{
-				Country:     cc,
-				CountryName: strings.TrimSpace(res.Country),
-				City:        TranslateCity(res.City),
-				Address:     ipStr,
-				RTT:         rtt,
-			}, nil
 		}
 	}
-
-	if body, rtt, err := fetchHTTPSJSON(ctx, dialHost, "ipinfo.io", "/json"); err == nil {
-		var res struct {
-			IP      string `json:"ip"`
-			City    string `json:"city"`
-			Country string `json:"country"`
-		}
-		if json.Unmarshal(body, &res) == nil && len(strings.TrimSpace(res.Country)) == 2 {
-			var ipStr string
-			if ip, e := netip.ParseAddr(strings.TrimSpace(res.IP)); e == nil {
-				ipStr = ip.String()
-			}
-			cc := strings.ToUpper(strings.TrimSpace(res.Country))
-			return ExitReport{
-				Country: cc,
-				City:    TranslateCity(res.City),
-				Address: ipStr,
-				RTT:     rtt,
-			}, nil
-		}
-	}
-
-	return traceExitInternal(ctx, func(cctx context.Context, addr string) (net.Conn, error) {
-		h, pStr, e := net.SplitHostPort(addr)
-		if e != nil {
-			return nil, e
-		}
-		var port uint16 = 443
-		if pStr == "80" {
-			port = 80
-		}
-		return dialHost(cctx, h, port)
-	}, true)
+	return ExitReport{}, &ExitProbeError{Stage: stage, cause: errors.Join(failures...)}
 }
 
 // PingEndpoint measures one-shot direct network latency to a VPN server endpoint.

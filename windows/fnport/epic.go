@@ -100,8 +100,8 @@ func fetchVia(p epicProbe, ip netip.Addr, dial func(context.Context, netip.AddrP
 
 // checkEpic: the services directly and, with a tunnel, through WARP: whether WARP helps where
 // directly they freeze, and whether it works at all
-func checkEpic(k *checker, w *warpTunnel) (direct, warp []epicResult) {
-	k.say("Сервисы Epic напрямую (вход, сервисы Fortnite, загрузка, подбор матчей, пати, чат)…")
+func checkEpic(k *checker, w *warpTunnel, path string) (direct, warp []epicResult) {
+	k.say("Сервисы Epic %s (вход, сервисы Fortnite, загрузка, подбор матчей, пати, чат)…", path)
 	ips := make([]netip.Addr, len(epicProbes))
 	for i, p := range epicProbes {
 		r := epicResult{Label: p.Label, State: "dns"}

@@ -27,16 +27,10 @@ func (e *engine) assignConnection(f *uflow) {
 		return
 	}
 
-	// Install under the same engine lock as close, so stopping cannot miss a socket.
-	e.mu.Lock()
-	select {
-	case <-e.done:
-		e.mu.Unlock()
+	if !e.lockLiveFlow(f) {
 		c.Close()
 		return
-	default:
 	}
-	f.mu.Lock()
 	queue := make(chan queuedUDP, maxPending)
 	for _, b := range f.pending {
 		queue <- e.queued(b)
@@ -44,7 +38,6 @@ func (e *engine) assignConnection(f *uflow) {
 	f.pending = nil
 	f.tunnel, f.send = c, queue
 	f.mu.Unlock()
-	e.mu.Unlock()
 	done := make(chan struct{})
 	go func() { defer close(done); e.backConnection(f, c) }()
 	// A tunnel waiting for its handshake must never block the shared TUN reader.

@@ -104,8 +104,8 @@ func TestConnectionUDPRecoversWithoutDirectFallback(t *testing.T) {
 	f.mu.Unlock()
 	m := newTransportMock(t)
 	m.start()
-	router.transport = transportClient(m)
-	defer router.transport.close()
+	router.transport.Store(transportClient(m))
+	defer router.transport.Load().close()
 	e.udp(wnet.UDPPacket{Src: src, Dst: dst, Payload: []byte("voice after recovery")})
 	select {
 	case packet := <-dev.out:
@@ -239,5 +239,31 @@ func TestEpicResourceHostsAndDiscordPreset(t *testing.T) {
 		if preset.selects(owner, host) != manual.selects(owner, host) {
 			t.Fatal("Discord preset differs from manual executable selection")
 		}
+	}
+}
+
+func TestRejectIncompleteWarpBeforeSaving(t *testing.T) {
+	s := defaultSettings()
+	s.Fake = ""
+	c := newController(s)
+	c.st = stateOn
+	c.persist = func(settings) error {
+		t.Fatal("incomplete WARP profile reached disk")
+		return nil
+	}
+	s.Connection.Enabled = true
+	if err := c.apply(s); err == nil || !strings.Contains(err.Error(), "ключ WARP") {
+		t.Fatal("missing validation", err)
+	}
+	if st, _ := c.state(); st != stateOn || c.settings().Connection.Enabled {
+		t.Fatal("lost the running configuration")
+	}
+	s.Warp.PrivateKey, s.Warp.Address, s.Warp.PeerKey = "test", "192.0.2.1", "test"
+	if _, err := s.config(); err != nil {
+		t.Fatal("complete WARP profile rejected", err)
+	}
+	s.Connection.Enabled, s.Warp = false, warpSettings{}
+	if _, err := s.config(); err != nil {
+		t.Fatal("disabled WARP requires a key", err)
 	}
 }

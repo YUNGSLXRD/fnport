@@ -44,7 +44,7 @@ func TestWarpStartupWithBlockedDNS(t *testing.T) {
 				}
 				return nil, errors.New("no endpoint")
 			}
-			runWarpSession(warpSettings{Always: true, Domains: []string{"epicgames.com"}}, nil, nil, relay, lookup, connect)
+			runWarpSession(warpSettings{Always: true, Domains: []string{"epicgames.com"}}, relay, lookup, connect)
 			if !called {
 				t.Fatal("endpoint selection waited for DNS")
 			}
@@ -135,4 +135,38 @@ func TestWarpProbeRejectsBurstThenStall(t *testing.T) {
 	if why == "" || d.Bytes != 0 {
 		t.Fatal("accepted burst followed by stalled tunnel")
 	}
+}
+
+func TestWarpRouteVisibleToUDPBeforeEndOfWarmup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cfg := testConfig()
+	router := &connectionRouter{settings: connectionSettings{Enabled: true, Epic: true}}
+	dns := newWinDNSBroker(router, nil, cfg.routes)
+	relay := &tcpRelay{ctx: ctx, dns: dns}
+	e := &engine{cfg: cfg, connection: router, tcp: relay, dns: dns}
+	ip := netip.MustParseAddr("192.0.2.8")
+	dns.addRoute = func(netip.Prefix) error { return nil }
+	second := make(chan struct{})
+	lookup := func(ctx context.Context, host string) []netip.Addr {
+		if host == "epicgames.com" {
+			return []netip.Addr{ip}
+		}
+		close(second)
+		<-ctx.Done()
+		return nil
+	}
+	connect := func(warpSettings) (*warpTunnel, error) {
+		select {
+		case <-second:
+			if !e.routed(ip) || relay.epicIP(ip) || dns.leases.ServiceOf(ip) != "" {
+				t.Error("first host route should work before the TCP snapshot or DNS lease")
+			}
+		case <-ctx.Done():
+			t.Error("second lookup never started")
+		}
+		cancel()
+		return nil, ctx.Err()
+	}
+	runWarpSession(warpSettings{Always: true, Domains: []string{"epicgames.com", "fortnite.com"}}, relay, lookup, connect)
 }

@@ -57,7 +57,7 @@ func (win *window) run() {
 	win.w.Option(app.Title("fnport"), app.Size(unit.Dp(880), unit.Dp(660)), app.MinSize(unit.Dp(760), unit.Dp(560)))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go win.g.ping.run(ctx, func() { changes.Add(1) })
+	go win.g.ping.run(ctx, &win.g.check.beacons, func() { changes.Add(1) })
 	// redraw when something changed; while fnport is on, the summary's packet counts move on
 	// their own, so that tab redraws once a second
 	go func() {

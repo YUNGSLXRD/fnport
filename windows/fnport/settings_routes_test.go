@@ -2,8 +2,12 @@ package main
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
 )
 
 func TestGameRouteUpgrade(t *testing.T) {
@@ -91,5 +95,29 @@ func TestSettingsBackupRestoreAndLegacyWarpMigration(t *testing.T) {
 	}
 	if restored.Warp.PrivateKey != "priv" {
 		t.Fatal("WARP key lost during backup restore")
+	}
+}
+
+func TestSelectedBundledFakeFallback(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "custom.bin"), []byte("custom"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	name := fakes.Default()
+	files := availableFakes(dir, name)
+	if len(files) != 2 || files[0].Name != "custom.bin" || files[1].Name != name || len(files[1].Data) == 0 {
+		t.Fatal("selected built-in was not recovered from the embedded copy")
+	}
+	for _, selected := range []string{"", "missing.bin", "custom.bin"} {
+		if got := availableFakes(dir, selected); len(got) != 1 || got[0].Name != "custom.bin" {
+			t.Fatal("changed spares or substituted an unrelated file", selected)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("override"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	files = availableFakes(dir, name)
+	if len(files) != 2 || files[1].Name != name || string(files[1].Data) != "override" {
+		t.Fatal("on-disk override lost")
 	}
 }

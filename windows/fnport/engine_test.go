@@ -186,6 +186,72 @@ func TestGameFlowGetsGoodPort(t *testing.T) {
 	}
 }
 
+func TestGameStallRequiresSilence(t *testing.T) {
+	now := time.Now()
+	f := &uflow{}
+	f.out.Store(61)
+	f.in.Store(12)
+	if f.stalled(now.Add(10 * time.Second)) {
+		t.Fatal("idle flow treated as stalled")
+	}
+	f.noteSend(now)
+	f.noteSend(now.Add(time.Second))
+	if f.stalled(now.Add(time.Second)) {
+		t.Fatal("reply window closed early")
+	}
+	if !f.stalled(now.Add(flowWatchInterval)) {
+		t.Fatal("missed silent flow with unanswered sends")
+	}
+	f.waitingSince = time.Time{}
+	if f.stalled(now.Add(10 * time.Second)) {
+		t.Fatal("flow already received a reply")
+	}
+	f.in.Store(0)
+	f.noteSend(now)
+	if f.stalled(now) || !f.stalled(now.Add(flowWatchInterval)) {
+		t.Fatal("wrong initial reply window")
+	}
+	f.in.Store(freezeIn + 1)
+	if f.stalled(now.Add(10 * time.Second)) {
+		t.Fatal("changed existing reply threshold")
+	}
+}
+
+func TestRemapKeepsRecoveredGameSocket(t *testing.T) {
+	cfg := testConfig()
+	cfg.fakes = nil
+	e := newEngine(cfg, newChanDev(), clientIP, nil)
+	defer e.close()
+	old, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &uflow{key: flowKey{50000, netip.MustParseAddrPort("127.0.0.1:9001"), clientIP},
+		game: true, frozen: true, conn: old, frozenConn: old, frozenAtIn: 12, port: old.LocalAddr().(*net.UDPAddr).Port,
+		waitingSince: time.Time{}}
+	f.out.Store(62)
+	f.in.Store(12)
+	e.flows[f.key] = f
+	e.remap(f)
+	if f.conn != old || f.frozen || f.remaps != 0 || f.in.Load() != 12 || old.SetReadDeadline(time.Time{}) != nil {
+		t.Fatal("replaced an active socket after replies resumed")
+	}
+
+	// A reply cancelled the first stall. A new pause before the queued
+	// remap runs must be evaluated separately by the watcher.
+	now := time.Now()
+	f.frozen, f.frozenConn, f.frozenAtIn = true, old, 12
+	f.noteReply(now.Add(-4 * time.Second))
+	f.noteSend(now.Add(-3 * time.Second))
+	if !f.stalled(now) {
+		t.Fatal("expected a second pause")
+	}
+	e.remap(f)
+	if f.conn != old || f.frozen || f.remaps != 0 || f.stops.replies != 0 {
+		t.Fatal("old remap survived an intervening reply")
+	}
+}
+
 func TestFrozenFlowRemapped(t *testing.T) {
 	srv := startGameServer(t, 15124)
 	dev := newChanDev()

@@ -122,7 +122,7 @@ func resolveBeacons() []netip.Addr {
 }
 
 // run pings until ctx ends; onUpdate is called after every round
-func (p *pinger) run(ctx context.Context, onUpdate func()) {
+func (p *pinger) run(ctx context.Context, probes *sync.Mutex, onUpdate func()) {
 	p.mu.Lock()
 	if len(p.list) == 0 {
 		p.mu.Unlock()
@@ -134,26 +134,30 @@ func (p *pinger) run(ctx context.Context, onUpdate func()) {
 	}
 	p.mu.Unlock()
 	for {
-		p.mu.Lock()
-		p.inRound = true
-		p.mu.Unlock()
-		onUpdate()
-		var wg sync.WaitGroup
-		for i, b := range p.snapshot() {
-			wg.Add(1)
-			go func(i int, a netip.Addr) {
-				defer wg.Done()
-				rtt := qos.Ping(a, pingPackets)
-				p.mu.Lock()
-				p.list[i].RTT, p.list[i].Checked = rtt, true
-				p.mu.Unlock()
-			}(i, b.Addr)
+		// Skip background traffic during the ISP check, including manual refreshes.
+		if probes.TryLock() {
+			p.mu.Lock()
+			p.inRound = true
+			p.mu.Unlock()
+			onUpdate()
+			var wg sync.WaitGroup
+			for i, b := range p.snapshot() {
+				wg.Add(1)
+				go func(i int, a netip.Addr) {
+					defer wg.Done()
+					rtt := qos.Ping(a, pingPackets)
+					p.mu.Lock()
+					p.list[i].RTT, p.list[i].Checked = rtt, true
+					p.mu.Unlock()
+				}(i, b.Addr)
+			}
+			wg.Wait()
+			p.mu.Lock()
+			p.inRound = false
+			p.mu.Unlock()
+			onUpdate()
+			probes.Unlock()
 		}
-		wg.Wait()
-		p.mu.Lock()
-		p.inRound = false
-		p.mu.Unlock()
-		onUpdate()
 		select {
 		case <-ctx.Done():
 			return

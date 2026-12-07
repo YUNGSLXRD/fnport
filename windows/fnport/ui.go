@@ -133,6 +133,7 @@ type view struct {
 	copyReport          widget.Clickable
 	openIssue           widget.Clickable
 	reportMsg           string
+	reportDone          chan string
 	scrolls             map[*widget.List]*smoothScroll
 	theme               widget.Enum
 
@@ -392,6 +393,15 @@ func (v *view) themeDark() bool {
 }
 
 func (v *view) frame(gtx C) {
+	if v.reportDone != nil {
+		select {
+		case report := <-v.reportDone:
+			v.reportDone = nil
+			gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(report))})
+			v.reportMsg = "Отчёт скопирован."
+		default:
+		}
+	}
 	if dark := v.themeDark(); dark != v.dark || !v.themed {
 		v.dark, v.themed = dark, true
 		if dark {
@@ -454,6 +464,8 @@ func (v *view) frame(gtx C) {
 		}))
 	if v.animating {
 		gtx.Execute(op.InvalidateCmd{})
+	} else if v.reportDone != nil {
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(50 * time.Millisecond)})
 	}
 }
 
@@ -655,7 +667,7 @@ func (v *view) connectionMainCard(gtx C) D {
 	}
 
 	title := vpn.ProtocolLabel(cs.Protocol)
-	if cs.Subscription != nil {
+	if modeOfProtocol(cs.Protocol, cs.Enabled) == "vpn" && cs.Subscription != nil {
 		if n := cs.Subscription.ActiveNode(); n != nil {
 			cleanName, _ := vpn.DisplayNodeName(n.Name)
 			if cleanName != "" {
@@ -680,11 +692,11 @@ func (v *view) connectionMainCard(gtx C) D {
 			}
 		}
 	} else {
-		if strings.HasPrefix(status, "ядро завершилось") {
-			dotC = colRed
-			canProbe = false
-		} else {
+		switch status {
+		case statusVPNOnline:
 			dotC = colGreen
+		case statusVPNUnverified, statusCoreExited:
+			dotC = colRed
 		}
 	}
 
@@ -718,7 +730,7 @@ func (v *view) connectionMainCard(gtx C) D {
 				cc = vpn.ColoCountry[exit.Colo]
 			}
 			pingDur := exit.ServerPing
-			if pingDur <= 0 && (isWARP || cs.Protocol == "amneziawg") {
+			if pingDur <= 0 {
 				pingDur = exit.RTT
 			}
 			if loc != "" || pingDur > 0 {
@@ -1104,7 +1116,7 @@ func (v *view) logTab(gtx C) D {
 
 // warnLine: log lines worth yellow (a flow froze or moved, a warning, a failure)
 func warnLine(l string) bool {
-	for _, s := range []string{"замёрзло (", "переведено на порт", "ВНИМАНИЕ", "не включилось", "нет сокета", "ломает", "не прочитан"} {
+	for _, s := range []string{"замёрзло (", "переведено на порт", "переведено на локальный порт", "ВНИМАНИЕ", "не включилось", "нет сокета", "ломает", "не прочитан"} {
 		if strings.Contains(l, s) {
 			return true
 		}
@@ -1122,7 +1134,7 @@ func (v *view) takeDraft() {
 	if info, err := physical(""); err == nil {
 		v.autoAdapter = fmt.Sprintf("Автоматически (сейчас «%s»)", info.Alias)
 	}
-	v.fakeFiles = fakes.List(fakesDir())
+	v.fakeFiles = availableFakes(fakesDir(), s.Fake)
 	v.adapter.Value = s.Adapter
 	v.fake.Value = s.Fake
 	v.ttl = s.FakeTTL
@@ -1222,9 +1234,14 @@ func (v *view) settingsTab(gtx C) D {
 		v.check.start(v.ctl.settings())
 		v.reportMsg, v.checkMsg = "", ""
 	}
-	if v.copyReport.Clicked(gtx) && res != nil {
-		gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(v.ctl.report(res)))})
-		v.reportMsg = "Отчёт скопирован."
+	if v.copyReport.Clicked(gtx) && v.reportDone == nil {
+		now, report := time.Now(), v.ctl.report(res)
+		snapshot := v.ctl.fortniteSnapshot()
+		done := make(chan string, 1)
+		v.reportDone, v.reportMsg = done, "Готовлю отчёт…"
+		go func() {
+			done <- snapshot.withFortniteAttempts(report, recentFortniteAttempts(now))
+		}()
 	}
 	if v.openIssue.Clicked(gtx) && v.open != nil {
 		v.open(issueURL)
@@ -1361,18 +1378,17 @@ func (v *view) checkCard(gtx C, running bool, lines []string, res *checkResult, 
 					return layout.Inset{Bottom: 3}.Layout(gtx, v.label(13, c, "• "+l).Layout)
 				}))
 			}
-			if !running {
-				kids = append(kids, vspace(12), layout.Rigid(func(gtx C) D {
-					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx C) D { return v.button(gtx, &v.copyReport, "Скопировать отчёт", false, true) }),
-						hspace(10),
-						layout.Rigid(func(gtx C) D { return v.button(gtx, &v.openIssue, "Открыть issue на GitHub", false, true) }),
-						hspace(12),
-						layout.Flexed(1, v.label(13, colGreen, v.reportMsg).Layout))
-				}), vspace(6), layout.Rigid(v.label(12, colMuted, "Адресов вашей сети в отчёте нет: серверы показаны городами. "+
-					"Вставьте отчёт в issue и впишите провайдера и город — отчёты от разных провайдеров помогают подобрать настройки.").Layout))
-			}
 		}
+		kids = append(kids, vspace(12), layout.Rigid(func(gtx C) D {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
+					return v.button(gtx, &v.copyReport, "Скопировать отчёт", false, v.reportDone == nil)
+				}),
+				hspace(10),
+				layout.Rigid(func(gtx C) D { return v.button(gtx, &v.openIssue, "Открыть issue на GitHub", false, true) }),
+				hspace(12),
+				layout.Flexed(1, v.label(13, colGreen, v.reportMsg).Layout))
+		}), vspace(6), layout.Rigid(v.label(12, colMuted, "Копируйте сразу после ошибки. Запускать проверку не нужно. fnport проверит до двух попыток за полчаса в FortniteGame.log и покажет доступные сведения о маршрутах и портах. IP скрыты. Укажите режим и код острова.").Layout))
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 	})
 }
@@ -1422,7 +1438,7 @@ func (v *view) adapterCard(gtx C) D {
 
 func (v *view) fakeCard(gtx C) D {
 	return v.card(gtx, func(gtx C) D {
-		kids := v.sectionTitle("Фейк", "Файлы из папки fakes рядом с программой. Выбранный — основной, остальные — запасные.")
+		kids := v.sectionTitle("Фейк", "Пользовательские файлы берутся из папки fakes. Если выбранного штатного файла нет, fnport использует встроенную копию.")
 		kids = append(kids, v.radio("", "Без фейка", &v.fake))
 		for _, f := range v.fakeFiles {
 			kids = append(kids, v.radio(f.Name, fmt.Sprintf("%s   (%s)", fakes.Label(f.Name), f.Name), &v.fake))

@@ -78,6 +78,12 @@ func TestImportVLESSRealCoreCheck(t *testing.T) {
 }
 
 func TestImportedVLESSRoundTrip(t *testing.T) {
+	for _, kind := range []string{"ip", "name"} {
+		t.Run(kind, func(t *testing.T) { importedVLESSRoundTrip(t, kind == "name") })
+	}
+}
+
+func importedVLESSRoundTrip(t *testing.T, domain bool) {
 	core := os.Getenv("FNPORT_TEST_SING_BOX")
 	if core == "" {
 		t.Skip("native core not configured")
@@ -115,11 +121,21 @@ func TestImportedVLESSRoundTrip(t *testing.T) {
 	if !ready {
 		t.Fatal("test VLESS listener unavailable")
 	}
+	bootstrap := &nodeDNS{}
+	if domain {
+		address = net.JoinHostPort("node.example", strconv.Itoa(port))
+		bootstrap.lookup = func(_ context.Context, name string) []netip.Addr {
+			if name != "node.example" {
+				return nil
+			}
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+		}
+	}
 	raw, _, err := importConnection("vless://"+uuid+"@"+address+"?security=none&type=tcp", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := startConnectionCommand(ctx, connectionSettings{Enabled: true, Protocol: "vless", Config: raw, Epic: true, Discord: true}, "lo0", func(ctx context.Context, args ...string) *exec.Cmd { return exec.CommandContext(ctx, core, args...) })
+	client, err := runConnectionCore(ctx, connectionSettings{Enabled: true, Protocol: "vless", Config: raw, Epic: true, Discord: true}, "lo0", func(ctx context.Context, args ...string) *exec.Cmd { return exec.CommandContext(ctx, core, args...) }, bootstrap)
 	if err != nil {
 		t.Fatal("imported VLESS client did not start", err)
 	}
@@ -197,7 +213,8 @@ func TestImportedVLESSRoundTrip(t *testing.T) {
 	cfg.captureAll = true
 	engine := newEngine(cfg, dev, clientIP, &tcpRelay{ctx: ctx})
 	defer engine.close()
-	router := &connectionRouter{settings: connectionSettings{Enabled: true, Protocol: "vless", Discord: true}, transport: client, trace: &networkTrace{}}
+	router := &connectionRouter{settings: connectionSettings{Enabled: true, Protocol: "vless", Discord: true}, trace: &networkTrace{}}
+	router.transport.Store(client)
 	router.ownerLookup = func(uint8, netip.AddrPort, netip.AddrPort) (wnet.ProcessOwner, error) {
 		return wnet.ProcessOwner{Name: "Discord.exe", PID: 1}, nil
 	}

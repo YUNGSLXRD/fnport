@@ -44,12 +44,28 @@ func joinReplies(rs []int) string {
 	var p []string
 	for _, r := range rs {
 		s := fmt.Sprint(qos.Got(r))
-		if qos.IsLossy(r) {
+		if qos.IsShortTail(r) {
+			s += " (одинаковый обрыв)"
+		} else if qos.IsLossy(r) {
 			s += " (потери)"
 		}
 		p = append(p, s)
 	}
 	return strings.Join(p, ", ")
+}
+
+func reportRound(round qos.Round) string {
+	out := joinReplies(round.Results())
+	var patterns []string
+	for i, e := range round {
+		if pat := replyPattern(e); pat != "" {
+			patterns = append(patterns, fmt.Sprintf("проба %d — %s", i+1, pat))
+		}
+	}
+	if len(patterns) > 0 {
+		out += " (" + strings.Join(patterns, ", ") + ")"
+	}
+	return out
 }
 
 func (c *controller) report(r *checkResult) string {
@@ -61,13 +77,97 @@ func (c *controller) report(r *checkResult) string {
 	}
 	b.WriteString(head + "\n")
 	line("Провайдер, город, тип подключения", "<впишите>")
-	s := r.Settings
-	if info, err := physical(s.Adapter); err == nil {
-		kind := info.Alias
-		if info.Tunnel {
-			kind += " (похоже на VPN)"
+	s := c.settings()
+	if r != nil {
+		r.writeChecks(line)
+	} else {
+		line("Проверка провайдера", "нет завершённой проверки")
+	}
+	if s.Connection.Enabled || s.Warp.Enabled {
+		proto := s.Connection.Protocol
+		if !s.Connection.Enabled {
+			proto = "warp"
 		}
-		line("Сетевой адаптер", kind)
+		if proto == "warp" {
+			st := maskAddresses(c.warpStatus(true))
+			if st == "" {
+				st = "включён в настройках, fnport сейчас выключен"
+			}
+			line("Подключение при копировании (WARP)", st)
+		} else {
+			st := maskAddresses(c.connectionStatus())
+			if st == "" || st == "Подключение выключено." {
+				st = "включено в настройках, fnport сейчас выключен"
+			}
+			line("Подключение при копировании ("+vpn.ProtocolLabel(proto)+")", st)
+		}
+	}
+	if s.Connection.Enabled && s.Connection.Epic {
+		mode := "автоматически"
+		if s.Connection.EpicAlways {
+			mode = "все сервисы через подключение"
+		}
+		line("Режим сервисов Epic при копировании", mode)
+	}
+	if s.Connection.Enabled && s.Connection.EpicIslands {
+		line("Творческие карты", "острова и подбор сначала через подключение")
+	}
+	phase, status := "в настройках", "выключен"
+	st, why := c.state()
+	switch {
+	case st == stateOn:
+		phase, status = "в работе", "включён"
+	case st == stateStarting:
+		status = "включается"
+	case why != "":
+		status = "не удалось включить"
+	}
+	line("fnport при копировании отчёта", status)
+	line("Фейк и TTL сейчас ("+phase+")", c.fakeLabel())
+	t := c.totals()
+	line("За этот запуск", fmt.Sprintf("%d соединений игры, %d без годного порта, %d замёрзло, %d переведено на новый порт, "+
+		"%d из %d проверенных портов прошли", t.GameFlows, t.NoGood, t.Frozen, t.Remaps, t.Good, t.Tested))
+
+	// Unlike the probe totals, these are actual game flows. Show both
+	// directions across remaps without including the player's IP or port.
+	flows := c.flows()
+	if len(flows) == 0 && t.GameFlows == 0 {
+		line("Игровой трафик", "fnport пока не увидел игровых соединений. Для разбора ошибки входа скопируйте отчёт сразу после попытки с включённым fnport.")
+	} else if len(flows) > 0 {
+		b.WriteString("\n<details><summary>Последние игровые соединения (пакеты за все смены порта)</summary>\n\n```\n")
+		for _, f := range flows[:min(8, len(flows))] {
+			kind := "управление"
+			if f.Match {
+				kind = "матч"
+			}
+			fmt.Fprintf(&b, "%s %s, порт сервера %d, отправок %d, ответов %d, смен порта %d\n",
+				f.Started.Format("15:04:05"), kind, f.Server.Port(), f.Out, f.In, f.Remaps)
+		}
+		b.WriteString("```\n</details>\n")
+	}
+
+	var recent []string
+	for _, l := range logLines() {
+		if !strings.Contains(l, "проверка провайдера:") {
+			recent = append(recent, maskAddresses(l))
+		}
+	}
+	if len(recent) > 40 {
+		recent = recent[len(recent)-40:]
+	}
+	b.WriteString("\n<details><summary>Последние события (адреса скрыты)</summary>\n\n```\n")
+	b.WriteString(strings.Join(recent, "\n"))
+	b.WriteString("\n```\n</details>\n")
+	return b.String()
+}
+
+func (r *checkResult) writeChecks(line func(string, string)) {
+	s := r.Settings
+	if r.Adapter != "" {
+		line("Сетевой адаптер при проверке", r.Adapter)
+	}
+	if r.AdapterWarning != "" {
+		line("Маршрут проверки", r.AdapterWarning)
 	}
 	line("Роутер сохраняет порт", map[string]string{"yes": "да", "no": "нет, меняет", "unknown": "не удалось узнать"}[r.PortKept])
 	if len(r.Epic) > 0 {
@@ -75,7 +175,7 @@ func (c *controller) report(r *checkResult) string {
 		for _, e := range r.Epic {
 			ep = append(ep, e.Label+": "+epicStateRU(e))
 		}
-		line("Сервисы Epic напрямую", strings.Join(ep, "; "))
+		line("Сервисы Epic "+r.epicPath(), strings.Join(ep, "; "))
 	}
 	if len(r.EpicWarp) > 0 {
 		var ep []string
@@ -84,28 +184,16 @@ func (c *controller) report(r *checkResult) string {
 		}
 		line("Сервисы Epic через WARP", strings.Join(ep, "; "))
 	}
-	if r.Settings.Connection.Enabled || r.Settings.Warp.Enabled {
-		proto := r.Settings.Connection.Protocol
-		if !r.Settings.Connection.Enabled {
-			proto = "warp"
-		}
-		if proto == "warp" {
-			st := maskAddresses(c.warpStatus(true))
-			if st == "" {
-				st = "включён в настройках, fnport сейчас выключен"
-			}
-			line("Подключение (WARP)", st)
-		} else {
-			st := maskAddresses(c.connectionStatus())
-			if st == "" || st == "Подключение выключено." {
-				st = "включено в настройках, fnport сейчас выключен"
-			}
-			line("Подключение ("+vpn.ProtocolLabel(proto)+")", st)
-		}
-	}
 	var ctl []string
 	for _, c := range r.Control {
-		ctl = append(ctl, c.City+" "+joinReplies(c.Replies))
+		detail := reportRound(c.Round)
+		if len(c.Fast) > 0 {
+			detail = reportRound(c.Fast) + " → медленный повтор " + detail
+		}
+		if n := c.cutoff(); n != 0 {
+			detail += fmt.Sprintf(" (повторная остановка после №%d)", n)
+		}
+		ctl = append(ctl, c.City+" "+detail)
 	}
 	line("Без фейка (ответов из 30)", strings.Join(ctl, "; "))
 	for i, sc := range r.Scans {
@@ -125,7 +213,7 @@ func (c *controller) report(r *checkResult) string {
 	if r.FakeCheck != nil {
 		line("Сравнение на одном маяке", fmt.Sprintf("%s: без фейка %s; с %s при TTL %d: %s (ответов из 30)", r.FakeCity, joinReplies(r.FakeControl), fakes.Label(r.FakeFile), r.FakeCheck.TTL, joinReplies(r.FakeCheck.Replies)))
 	}
-	res := map[string]string{"yes": "заморозка есть", "no": "на маяках заморозки нет", "no_reply": "маяки не ответили", "unclear": "неясно"}[r.Freeze]
+	res := map[string]string{"yes": "в пробах маяка ответы прекращались", "no": "на маяках заморозки нет", "no_reply": "маяки не ответили", "unclear": "неясно"}[r.Freeze]
 	if f := map[string]string{"works": "две полные серии с фейком прошли", "kills": "фейк убивает соединения", "fails": "фейк не помогает",
 		"partial": "смешанные ответы с фейком, без рекомендации менять TTL", "unclear": "влияние фейка на маяк неясно", "harmless": "маяк отвечает с фейком", "lower": "при текущем TTL ответы пропали, меньший прошел две серии"}[r.Fake]; f != "" {
 		res += ", " + f
@@ -147,27 +235,32 @@ func (c *controller) report(r *checkResult) string {
 		set += ", только пропуск"
 	}
 	line("Настройки при проверке", set)
-	phase := "в настройках"
-	if st, _ := c.state(); st == stateOn {
-		phase = "в работе"
-	}
-	line("Фейк и TTL сейчас ("+phase+")", c.fakeLabel())
 	line("Применение проверки", "сама проверка не меняет фейк и TTL; рекомендация применяется только по кнопке")
-	t := c.totals()
-	line("За этот запуск", fmt.Sprintf("%d соединений игры, %d без годного порта, %d замёрзло, %d переведено на новый порт, "+
-		"%d из %d проверенных портов прошли", t.GameFlows, t.NoGood, t.Frozen, t.Remaps, t.Good, t.Tested))
+}
 
-	var recent []string
-	for _, l := range logLines() {
-		if !strings.Contains(l, "проверка провайдера:") {
-			recent = append(recent, maskAddresses(l))
+// Append the game summary to the fnport snapshot taken at the time of the click.
+func (s fortniteSnapshot) withFortniteAttempts(report string, attempts []fortniteAttempt) string {
+	if len(attempts) == 0 {
+		return report + "\n**Вход в Fortnite**: в FortniteGame.log не найдены итоги недавних попыток.\n"
+	}
+	var b strings.Builder
+	b.WriteString(report)
+	b.WriteString("\nВремя указано по итогам входа из FortniteGame.log. Попытка без итоговой записи может отсутствовать.\n")
+	hasPeers, hasRoutes := false, false
+	for _, a := range attempts {
+		fmt.Fprintf(&b, "\n**Fortnite, %s**: %s\n", a.at.Format("15:04:05"), a.description())
+		a.writeEntry(&b)
+		if s.writeRoutes(&b, a) {
+			hasRoutes = true
 		}
+		s.writeComparison(&b, a)
+		hasPeers = hasPeers || len(a.peers) != 0
 	}
-	if len(recent) > 40 {
-		recent = recent[len(recent)-40:]
+	if hasRoutes {
+		b.WriteString("\nПоказаны новые TCP-соединения, которые увидел fnport. «Напрямую» означает без туннеля fnport. Сервисы могут обслуживать и другие запросы. Объём указан за всё время завершённых соединений со счётчиком.\n")
 	}
-	b.WriteString("\n<details><summary>Последние события (адреса скрыты)</summary>\n\n```\n")
-	b.WriteString(strings.Join(recent, "\n"))
-	b.WriteString("\n```\n</details>\n")
+	if hasPeers {
+		b.WriteString("\nАдрес в журнале игры сам по себе не подтверждает отправку UDP. Из закрытых UDP-соединений fnport хранит только игровые.\n")
+	}
 	return b.String()
 }

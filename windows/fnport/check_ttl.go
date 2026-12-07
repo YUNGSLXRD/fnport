@@ -9,7 +9,7 @@ func fullCheckTTL(replies []int) bool {
 		return false
 	}
 	for _, n := range replies {
-		if qos.Got(n) < qos.PassMin {
+		if !qos.Passed(n) {
 			return false
 		}
 	}
@@ -66,7 +66,7 @@ func selectCheckTTL(lo, hi, current int, preserve bool, scan *fakeScan, probe fu
 			scan.KillControl = append([]int(nil), control...)
 			// Both baseline sockets must still answer substantially. Otherwise the
 			// beacon itself may be limiting replies and cannot implicate the fake.
-			if len(control) == 2 && qos.Got(control[0]) >= qos.FrozenMin && qos.Got(control[1]) >= qos.FrozenMin {
+			if len(control) == 2 && qos.Count(control, "limited") == 0 && qos.Count(control, "silent") == 0 {
 				if partial != 0 {
 					return "partial", partial, 0
 				}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	mrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"sync"
@@ -22,11 +21,12 @@ import (
 
 const (
 	mtu               = 1420
-	freezeOut         = 60 // a flow counts as frozen: >= this many packets out ...
-	freezeIn          = 26 // ... while replies stay at or below this
-	maxRemaps         = 4  // attempts to move one frozen flow to a fresh port
+	flowWatchInterval = 2 * time.Second
+	freezeOut         = 60 // a possible stall, confirmed only after replies stop
+	freezeIn          = 26
+	maxRemaps         = 4 // attempts to move one frozen flow to a fresh port
 	idleAfter         = 3 * time.Minute
-	maxProbeQueueWait = 5 * time.Second // waiting for other flows, not a partial-probe timeout
+	maxProbeQueueWait = 5 * time.Second // queue and admission of complete probe rounds
 	maxPending        = 128             // packets held per flow while its port is being probed
 )
 
@@ -103,9 +103,16 @@ type uflow struct {
 	pending        [][]byte
 	endLogged      bool
 	remaps         int
+	remapFailures  int
 	frozen         bool // reported, waiting for a remap
 	last           time.Time
 	started        time.Time
+	waitingSince   time.Time // first send since the latest reply on this port
+	outAtReply     int64     // out snapshot on the current socket
+	frozenAtIn     int64     // cancel a pending remap on any further reply
+	frozenConn     *net.UDPConn
+	writeFailed    bool // local send error on this socket only
+	stops          flowStops
 
 	writeFailures     atomic.Int64
 	out, in           atomic.Int64 // since the current port
@@ -226,10 +233,12 @@ func (e *engine) routed(a netip.Addr) bool {
 			return true
 		}
 	}
-	if e.connection != nil && e.connection.leases != nil && e.connection.leases.ServiceOf(a) != "" {
+	// A /32 installed at WARP startup can predate the DNS lease or
+	// outlive it. Forward its UDP without promoting it to game traffic.
+	if e.dns != nil && e.dns.hasHostRoute(a) {
 		return true
 	}
-	return false
+	return e.connection != nil && e.connection.serviceOf(a) != ""
 }
 
 func (e *engine) udp(p wnet.UDPPacket) {
@@ -252,15 +261,21 @@ func (e *engine) udp(p wnet.UDPPacket) {
 
 	f.mu.Lock()
 	f.last = time.Now()
-	if f.failed {
+	if !f.retryAfter.IsZero() {
 		if time.Now().Before(f.retryAfter) {
 			f.mu.Unlock()
 			return
 		}
+		selected := f.failed
 		f.failed = false
+		f.retryAfter = time.Time{}
 		f.pending = append(f.pending, append([]byte(nil), p.Payload...))
 		f.mu.Unlock()
-		go e.assignConnection(f)
+		if selected {
+			go e.assignConnection(f)
+		} else {
+			go e.assignDirect(f)
+		}
 		return
 	}
 	c, tunnel, send := f.conn, f.tunnel, f.send
@@ -276,6 +291,9 @@ func (e *engine) udp(p wnet.UDPPacket) {
 		}
 		return
 	}
+	if tunnel == nil {
+		f.noteSend(f.last)
+	}
 	f.mu.Unlock()
 	if tunnel != nil {
 		select {
@@ -288,25 +306,6 @@ func (e *engine) udp(p wnet.UDPPacket) {
 	} else {
 		e.sendDirect(f, c, p.Payload, false)
 	}
-}
-
-// openPort binds port, or any free port when it is taken
-func openPort(port int) (*net.UDPConn, int, error) {
-	if port != 0 {
-		if c, err := wnet.ListenUDP(port, true); err == nil {
-			return c, port, nil
-		}
-	}
-	var last error
-	for i := 0; i < 20; i++ {
-		p := portMin + mrand.IntN(portRange)
-		c, err := wnet.ListenUDP(p, true)
-		if err == nil {
-			return c, p, nil
-		}
-		last = err
-	}
-	return nil, 0, last
 }
 
 // lockBefore bounds time spent queued behind another flow while preserving
@@ -341,6 +340,31 @@ func (e *engine) assign(f *uflow) {
 		e.assignConnection(f)
 		return
 	}
+	if f.game {
+		e.stat.add(&e.stat.gameFlows, 1)
+	}
+	e.assignDirect(f)
+}
+
+// A socket opened outside e.mu can finish after stop, expiry or replacement.
+// On success the caller owns f.mu, never e.mu, while flushing queued packets.
+func (e *engine) lockLiveFlow(f *uflow) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.flows[f.key] != f {
+		return false
+	}
+	select {
+	case <-e.done:
+		return false
+	default:
+	}
+	f.mu.Lock()
+	return true
+}
+
+func (e *engine) assignDirect(f *uflow) {
+	dst := f.key.dst
 	var choice portChoice
 	if f.game {
 		deadline := f.started.Add(maxProbeQueueWait)
@@ -353,14 +377,19 @@ func (e *engine) assign(f *uflow) {
 			return
 		default:
 		}
-		e.stat.add(&e.stat.gameFlows, 1)
 	}
-	c, port, err := openPort(choice.port)
+	c, port, err := openPort(choice.port, wnet.ListenUDP)
 	if err != nil {
-		logf("соединение %s: нет сокета: %v", dst, err)
-		e.mu.Lock()
-		delete(e.flows, f.key)
-		e.mu.Unlock()
+		if e.lockLiveFlow(f) {
+			report := !f.reported
+			f.reported = true
+			f.retryAfter = time.Now().Add(time.Second)
+			f.pending = nil
+			f.mu.Unlock()
+			if report {
+				logf("соединение %s: нет сокета: %v", dst, err)
+			}
+		}
 		return
 	}
 	if f.game {
@@ -376,14 +405,20 @@ func (e *engine) assign(f *uflow) {
 			f.mu.Unlock()
 		}
 	}
-	f.mu.Lock()
+	if !e.lockLiveFlow(f) {
+		c.Close()
+		return
+	}
+	f.reported = false
 	f.conn, f.port = c, port
 	held, dropped := f.pending, f.pendingDropped
 	f.pending = nil
 	// Keep the flow locked until its initial datagrams have left the socket.
 	// Otherwise udp() can send a fresh packet ahead of held packets, especially
 	// while the assignment log is waiting for a file/UI reader.
+	sentAt := time.Now()
 	for _, b := range held {
+		f.noteSend(sentAt)
 		e.sendDirect(f, c, b, true)
 	}
 	f.mu.Unlock()
@@ -418,10 +453,13 @@ func (e *engine) back(f *uflow, c *net.UDPConn) {
 		if from != f.key.dst {
 			continue
 		}
-		f.in.Add(1)
-		seq := f.totalIn.Add(1)
 		f.mu.Lock()
-		f.last = time.Now()
+		if f.conn != c {
+			f.mu.Unlock()
+			return // a late reply on a retired port cannot validate the new port
+		}
+		f.noteReply(time.Now())
+		seq := f.totalIn.Add(1)
 		f.mu.Unlock()
 		writeErr := e.dev.WritePacket(wnet.BuildUDP4(from, client, buf[:n], uint16(e.ipID.Add(1))))
 		e.traceGamePacket(f, "rx", seq, n, c.LocalAddr().(*net.UDPAddr).Port, false, writeErr == nil)
@@ -431,9 +469,67 @@ func (e *engine) back(f *uflow, c *net.UDPConn) {
 	}
 }
 
+// Account on the same socket selected under f.mu, not its replacement.
+func (f *uflow) noteSend(now time.Time) {
+	f.out.Add(1)
+	if f.waitingSince.IsZero() {
+		f.waitingSince = now
+	}
+}
+
+// Learn from completed remaps of this exact game flow only. Game replies
+// are not numbered echoes, so this is a recurring stall count, not the
+// sequence number of a lost request. Never pool different servers or modes.
+type flowStops struct {
+	replies   int64
+	port      int
+	confirmed bool
+	until     time.Time
+}
+
+func (f *uflow) noteReply(now time.Time) {
+	in := f.in.Add(1)
+	f.last = now
+	f.waitingSince = time.Time{}
+	f.outAtReply = f.out.Load()
+	if in > f.stops.replies && f.stops.replies != 0 {
+		f.stops = flowStops{} // this port progressed beyond the old count
+	}
+}
+
+// Called under f.mu only when a replacement socket is ready and the old
+// one is still stalled. Failed or cancelled replacements teach us nothing.
+func (f *uflow) recordStop(now time.Time, ttl time.Duration) bool {
+	n := f.in.Load()
+	if n == 0 || n > freezeIn || f.port == 0 || ttl <= 0 || f.writeFailed || f.out.Load()-f.outAtReply < n {
+		f.stops = flowStops{}
+		return false
+	}
+	prev := f.stops
+	repeated := prev.replies == n && prev.port != f.port && now.Before(prev.until)
+	f.stops = flowStops{replies: n, port: f.port, confirmed: repeated, until: now.Add(ttl)}
+	return repeated && !prev.confirmed
+}
+
+// The normal rule stays in force until two distinct ports stalled at the
+// same reply count. On a repeat, require a full probe batch of sends at a
+// minimum, at least as many new sends as replies, and ongoing traffic.
+func (f *uflow) stalled(now time.Time) bool {
+	if f.waitingSince.IsZero() || now.Sub(f.waitingSince) < flowWatchInterval {
+		return false
+	}
+	out, in := f.out.Load(), f.in.Load()
+	if out >= freezeOut {
+		return in <= freezeIn
+	}
+	return f.stops.confirmed && now.Before(f.stops.until) && f.port != f.stops.port &&
+		in == f.stops.replies && out >= max(int64(probePkts), 2*in) && out-f.outAtReply >= in &&
+		!f.writeFailed && f.last.After(f.waitingSince) && now.Sub(f.last) < flowWatchInterval
+}
+
 // watch: frozen game flows move to a fresh port, idle flows close
 func (e *engine) watch() {
-	tick := time.NewTicker(2 * time.Second)
+	tick := time.NewTicker(flowWatchInterval)
 	defer tick.Stop()
 	for {
 		select {
@@ -449,8 +545,20 @@ func (e *engine) watch() {
 		e.mu.Unlock()
 		for _, f := range all {
 			f.mu.Lock()
-			c, port, idle, frozen, remaps := f.conn, f.port, time.Since(f.last) > idleAfter, f.frozen, f.remaps
+			now := time.Now()
+			idle := now.Sub(f.last) > idleAfter
 			tunnel := f.tunnel
+			stalled := !idle && f.game && f.conn != nil && tunnel == nil && !f.frozen && f.stalled(now)
+			var port, remaps int
+			var out, in int64
+			var silent time.Duration
+			if stalled {
+				f.frozen = true
+				port, remaps = f.port, f.remaps+f.remapFailures
+				out, in = f.out.Load(), f.in.Load()
+				f.frozenAtIn, f.frozenConn = in, f.conn
+				silent = now.Sub(f.waitingSince)
+			}
 			traceNow := tunnel != nil && e.connection != nil && e.connection.trace != nil && time.Since(f.traceAt) >= 10*time.Second
 			if traceNow {
 				f.traceAt = time.Now()
@@ -459,46 +567,56 @@ func (e *engine) watch() {
 			if traceNow {
 				e.connection.trace.udpStats(netip.AddrPortFrom(f.key.srcIP, f.key.cport), f.key.dst, networkUDPStats{QueueMaxMS: float64(f.queueMaxNS.Swap(0)) / 1e6, WriteMaxMS: float64(f.writeMaxNS.Swap(0)) / 1e6, QueueDropped: f.queueDrops.Swap(0), Out: f.totalOut.Load(), In: f.totalIn.Load(), Queued: len(f.send)})
 			}
-			if c == nil && tunnel == nil {
-				if idle {
-					e.mu.Lock()
-					delete(e.flows, f.key)
-					e.mu.Unlock()
-				}
-				continue
-			}
 			if idle {
-				f.mu.Lock()
-				f.logGameEnd()
-				f.mu.Unlock()
-				if c != nil {
-					c.Close()
-				}
-				if tunnel != nil {
-					tunnel.Close()
-				}
-				e.mu.Lock()
-				delete(e.flows, f.key)
-				e.mu.Unlock()
-				if f.game && tunnel == nil && e.gone != nil {
-					e.gone(f.info(false))
-				}
+				e.expireFlow(f)
 				continue
 			}
-			out, in := f.out.Load(), f.in.Load()
-			if tunnel != nil || !f.game || out < freezeOut || in > freezeIn || frozen {
+			if !stalled {
 				continue
 			}
-			f.mu.Lock()
-			f.frozen = true
-			f.mu.Unlock()
 			e.stat.add(&e.stat.frozen, 1)
 			e.prober.drop(f.key.dst, port)
-			logf("соединение %s с порта %d замёрзло (ушло %d, пришло %d)", f.key.dst, port, out, in)
+			reason := ""
+			if out < freezeOut {
+				reason = " (повторная остановка на том же числе ответов)"
+			}
+			logf("соединение %s с порта %d замёрзло (ушло %d, пришло %d), без ответа %d мс%s", f.key.dst, port, out, in, silent.Milliseconds(), reason)
 			if remaps < maxRemaps {
 				go e.remap(f)
 			}
 		}
+	}
+}
+
+// Recheck after the watcher snapshot. A new datagram or socket swap may
+// have arrived in the meantime. Detach before closing so a late install fails.
+func (e *engine) expireFlow(f *uflow) {
+	e.mu.Lock()
+	if e.flows[f.key] != f {
+		e.mu.Unlock()
+		return
+	}
+	f.mu.Lock()
+	if time.Since(f.last) <= idleAfter {
+		f.mu.Unlock()
+		e.mu.Unlock()
+		return
+	}
+	delete(e.flows, f.key)
+	e.mu.Unlock()
+	c, tunnel := f.conn, f.tunnel
+	if c != nil || tunnel != nil {
+		f.logGameEnd()
+	}
+	f.mu.Unlock()
+	if c != nil {
+		c.Close()
+		if f.game && e.gone != nil {
+			e.gone(f.info(false))
+		}
+	}
+	if tunnel != nil {
+		tunnel.Close()
 	}
 }
 
@@ -510,36 +628,59 @@ func (e *engine) remap(f *uflow) {
 	dst := f.key.dst
 	var choice portChoice
 	e.prober.mu.Lock()
-	if t := e.prober.targets[dst]; t != nil {
-		for _, g := range t.good {
-			if !e.busy(g.port) {
-				choice = g
-				break
-			}
-		}
+	if t := e.prober.cachedTarget(dst); t != nil {
+		choice = t.available(e.busy)
 	}
 	e.prober.mu.Unlock()
-	c, port, err := openPort(choice.port)
+	c, port, err := openPort(choice.port, wnet.ListenUDP)
 	if err != nil {
-		logf("перевод %s: нет сокета: %v", dst, err)
+		if e.lockLiveFlow(f) {
+			// Let the next watcher tick retry, bounded like successful remaps.
+			if f.frozenConn == f.conn && f.frozenAtIn == f.in.Load() {
+				f.remapFailures++
+			}
+			f.frozen, f.frozenConn = false, nil
+			f.mu.Unlock()
+			logf("перевод %s: нет сокета: %v", dst, err)
+		}
 		return
 	}
 	if fake := e.prober.fakeNow(); fake != nil {
 		sendFake(c, fake, dst, e.prober.fakeTTL())
 		time.Sleep(fakeGap)
 	}
-	f.mu.Lock()
+	if !e.lockLiveFlow(f) {
+		c.Close()
+		return
+	}
+	// Another flow's probe can delay a remap. Keep the old socket if
+	// replies resumed while this one waited for a port.
+	now := time.Now()
+	if f.frozen && (f.conn != f.frozenConn || f.in.Load() != f.frozenAtIn || !f.stalled(now)) {
+		f.frozen, f.frozenConn = false, nil
+		f.mu.Unlock()
+		c.Close()
+		return
+	}
+	learned := f.frozen && f.recordStop(now, e.cfg.verdictTTL)
+	stopAt := f.stops.replies
 	old := f.conn
 	f.conn, f.port = c, port
 	f.remaps++
 	n := f.remaps
-	f.frozen = false
-	f.mu.Unlock()
+	f.frozen, f.frozenConn = false, nil
+	f.writeFailed = false
 	f.out.Store(0)
 	f.in.Store(0)
+	f.outAtReply, f.frozenAtIn = 0, 0
+	f.waitingSince = time.Time{}
+	f.mu.Unlock()
 	old.Close()
 	go e.back(f, c)
 	e.stat.add(&e.stat.remaps, 1)
+	if learned {
+		logf("игра %s на двух портах перестала отвечать после %d ответов. При повторе проверю тишину раньше", dst, stopAt)
+	}
 	logf("соединение %s переведено на локальный порт %d (%s, попытка %d)", dst, port, choice.description(port), n)
 }
 
@@ -618,12 +759,22 @@ func (e *engine) summary() string {
 }
 
 func (e *engine) sendDirect(f *uflow, c *net.UDPConn, payload []byte, initial bool) {
-	f.out.Add(1)
 	seq := f.totalOut.Add(1)
 	n, err := c.WriteToUDPAddrPort(payload, f.key.dst)
 	ok := err == nil && n == len(payload)
 	if !ok {
 		f.writeFailures.Add(1)
+		// The initial queue drains under f.mu. A later write may finish
+		// on a retired socket and must not taint its replacement.
+		if !initial {
+			f.mu.Lock()
+		}
+		if f.conn == c {
+			f.writeFailed = true
+		}
+		if !initial {
+			f.mu.Unlock()
+		}
 	}
 	e.traceGamePacket(f, "tx", seq, len(payload), c.LocalAddr().(*net.UDPAddr).Port, initial, ok)
 }

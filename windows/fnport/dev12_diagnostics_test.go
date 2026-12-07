@@ -148,14 +148,14 @@ func TestWarpNativeProbeHonorsCancellation(t *testing.T) {
 func TestWarpFallbackDoesNotStartComparison(t *testing.T) {
 	germany := newOfflineWarpTunnel(t)
 	best, err := selectWarpExit(context.Background(), []string{"DE", "next"}, 30*time.Millisecond,
-		func(ctx context.Context, ep string) (*warpTunnel, time.Duration, string) {
+		func(ctx context.Context, ep string) (*warpTunnel, time.Duration, string, error) {
 			if _, ok := ctx.Deadline(); ok {
 				t.Fatal("fallback started short window")
 			}
 			if ep == "DE" {
-				return germany, time.Millisecond, "FRA"
+				return germany, time.Millisecond, "FRA", nil
 			}
-			return nil, 0, ""
+			return nil, 0, "", nil
 		})
 	if err != nil || best != germany {
 		t.Fatalf("lost fallback: %p, %v", best, err)
@@ -172,13 +172,13 @@ func TestWarpComparisonWindow(t *testing.T) {
 			window = time.Minute // This case must end by parent cancellation, not a timer.
 		}
 		best, err := selectWarpExit(parent, []string{"FI", "slow", "unused"}, window,
-			func(ctx context.Context, ep string) (*warpTunnel, time.Duration, string) {
+			func(ctx context.Context, ep string) (*warpTunnel, time.Duration, string, error) {
 				switch ep {
 				case "FI":
 					if _, ok := ctx.Deadline(); ok {
 						t.Fatal("fallback started short window")
 					}
-					return finland, 40 * time.Millisecond, "HEL"
+					return finland, 40 * time.Millisecond, "HEL", nil
 				case "slow":
 					if _, ok := ctx.Deadline(); !ok {
 						t.Fatal("missing comparison deadline")
@@ -187,10 +187,10 @@ func TestWarpComparisonWindow(t *testing.T) {
 						cancel()
 					}
 					<-ctx.Done()
-					return nil, 0, ""
+					return nil, 0, "", nil
 				default:
 					t.Fatalf("probed after window expired: %s", ep)
-					return nil, 0, ""
+					return nil, 0, "", nil
 				}
 			})
 		cancel()
