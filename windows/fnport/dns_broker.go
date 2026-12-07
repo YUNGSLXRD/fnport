@@ -370,11 +370,7 @@ func (b *winDNSBroker) refreshServiceRoutes(ctx context.Context, tunnelReady boo
 	if s.EpicIslands && tunnelReady {
 		// Prime cached launcher names independent of the general Epic setting.
 		// Other matchmaking regions are learned from the client's DNS queries.
-		hosts := []string{"fortnite-matchmaking-public-service-live-eu.ol.epicgames.com"}
-		for _, svc := range islandServices {
-			hosts = append(hosts, svc.host)
-		}
-		resolveGroup("epic", hosts, true)
+		resolveGroup("epic", vpn.IslandWarmup(), true)
 	}
 	if s.Epic {
 		if n := resolveGroup("epic", vpn.EpicDomains, false); n > 0 && tunnelReady {

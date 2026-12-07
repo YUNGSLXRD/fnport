@@ -8,6 +8,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 )
 
 func TestLinuxRealCoreConfigurationAndLifecycle(t *testing.T) {
@@ -19,7 +21,7 @@ func TestLinuxRealCoreConfigurationAndLifecycle(t *testing.T) {
 	runNetTest(t, "", "ip", "link", "set", "lo", "up")
 	c := routerTestConfig()
 	c.WAN = "lo"
-	raw, err := c.coreConfig()
+	raw, err := c.coreConfig(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +46,7 @@ func TestLinuxRealCoreConfigurationAndLifecycle(t *testing.T) {
 		t.Fatal("proxy remained after stop")
 	}
 	c.Protocol = "warp"
-	raw, err = c.coreConfig()
+	raw, err = c.coreConfig(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,5 +66,24 @@ func TestLinuxPackagedDiscordData(t *testing.T) {
 	}())
 	if err != nil || len(domains) != 20 || len(voice) != 8 {
 		t.Fatal("packaged Discord data does not load", err)
+	}
+}
+
+func TestTunnelHealthRequiresReply(t *testing.T) {
+	for _, respond := range []bool{false, true} {
+		dns := vpn.NewDoHClient("plain", "cloudflare", func(_ context.Context, _ string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				req, err := vpn.ReadTCPDNS(server)
+				if err == nil && respond {
+					_ = vpn.WriteTCPDNS(server, dnsAnswer(t, req, [4]byte{1, 1, 1, 1}, 60))
+				}
+			}()
+			return client, nil
+		})
+		if ok := probeTunnelConnectivity(t.Context(), dns); ok != respond {
+			t.Fatalf("response=%t, health=%t", respond, ok)
+		}
 	}
 }

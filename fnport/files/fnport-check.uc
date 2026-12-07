@@ -2,7 +2,7 @@
 // fnport-check: gentle test of the path to Epic's QoS beacons, started from LuCI
 // (Services -> fnport -> ISP check). Finds out whether the ISP freezes game UDP after
 // 25 packets, and if so whether the whitelist fake lifts the freeze and with which TTL.
-// About 10-25 probe sockets in all, spaced out over 20-60 s: probing a lot gets the address punished.
+// Each round uses two sockets, spaced from other rounds to limit load on the beacons.
 //
 //   fnport-check start   run a check in the background (refused while one runs or right after one)
 //   fnport-check status  print the state and the result as JSON
@@ -10,9 +10,10 @@
 
 import * as socket from 'socket';
 import { rand } from 'math';
-import { popen, readfile, writefile, rename, access } from 'fs';
+import { popen, readfile, writefile, rename } from 'fs';
 import { cursor } from 'uci';
-import { verdict, count, both_passed, both_answered, all_silent, compare_fake, full_series, measured_ttl, select_ttl } from './fnport-check-policy.uc';
+import { ECHO_PKTS, record_echo } from './fnport-echo.uc';
+import { echo_round, retry_beacon, beacon_baseline, compare_fake, full_series, measured_ttl, select_ttl } from './fnport-check-policy.uc';
 
 const SELF = '/usr/libexec/fnport-check';
 const STATE = '/var/run/fnport-check.json';   // root-only directory: no symlink games
@@ -23,9 +24,7 @@ const BEACON_PORT = 22222;
 const BEACON_FALLBACK = [ '3.66.90.173', '3.66.90.156', '18.133.162.202', '13.37.148.3' ];
 const PUBLIC_DNS = [ '77.88.8.8', '8.8.8.8' ];
 const DEFAULT_FAKE = '/usr/share/fnport/quic_initial_vk_com.bin';
-const PKTS = 30, PASS = 26;     // TSPU stops replies at 25, so more than 25 means no freeze
-const FROZEN_MIN = 20;          // a freeze stops at 24-25; far fewer is the echo's rate limit or loss
-const LOSSY = 1000;             // added to a count that is loss, not a freeze
+const POLICY = 4;
 const IV_MS = 30, WAIT_MS = 400, FAKE_GAP_MS = 30;
 const SLOW_IV_MS = 100;           // about 0.5 KB/s: well under the echo's limit for one address
 const GAP_MS = 2000;            // pause between probe rounds
@@ -101,68 +100,69 @@ function beacons() {
 	return { list: slice(out, 0, 3), source };
 }
 
-// n sockets in parallel, each sends PKTS tagged packets to the QoS echo; with ttl, one fake first
-function probe(host, n, fake, ttl, iv) {
-	let socks = [];
-	for (let i = 0; i < n; i++) {
-		let s = socket.create(socket.AF_INET, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK);
-		if (!s) continue;
-		if (!s.bind({ address: '0.0.0.0', port: 0 })) { s.close(); continue; }
-		push(socks, { s, tag: chr(rand() % 256, rand() % 256), got: 0, late: false });
-	}
+// Each socket sends one numbered series. A local send failure invalidates the round.
+function probe_sockets(socks, host, fake, ttl, iv) {
+	let dst = { address: host, port: BEACON_PORT }, sent = 0;
 	let pollset = map(socks, o => [ o.s, socket.POLLIN ]);
 	if (ttl) {
 		for (let o in socks) {
-			o.s.setopt(socket.IPPROTO_IP, socket.IP_TTL, ttl);
-			o.s.send(fake, 0, { address: host, port: BEACON_PORT });
-			o.s.setopt(socket.IPPROTO_IP, socket.IP_TTL, 64);
+			if (!o.s.setopt(socket.IPPROTO_IP, socket.IP_TTL, ttl) ||
+			    o.s.send(fake, 0, dst) != length(fake) ||
+			    !o.s.setopt(socket.IPPROTO_IP, socket.IP_TTL, 64))
+				return [];
 		}
 		sleep_ms(FAKE_GAP_MS);
 	}
 	let drain = () => {
 		for (let o in socks) {
 			let d, from = {};
-			while ((d = o.s.recv(2048, 0, from)) != null && length(d) > 0)
-				if (from.address == host && from.port == BEACON_PORT && substr(d, 0, 2) == o.tag) {
-					o.got++;
-					// a reply to a packet past the 25th: whatever is missing, the flow was not frozen
-					if (length(d) >= 4 && (ord(d, 2) << 8 | ord(d, 3)) >= 25) o.late = true;
-				}
+			while (type(d = o.s.recv(2048, 0, from)) == 'string')
+				if (from.address == host && from.port == BEACON_PORT)
+					o.mask = record_echo(o.mask, o.tag, d, sent);
 		}
 	};
-	for (let i = 0; i < PKTS; i++) {
+	for (let i = 0; i < ECHO_PKTS; i++) {
 		for (let o in socks) {
 			let pkt = o.tag + chr(i >> 8, i & 255);
 			for (let j = 0; j < 10; j++) pkt += chr(rand() % 256);
 			pkt += chr(0xaa, 0xaa, 0xaa, 0xaa, 0xbb, 0xbb, 0xbb, 0xbb);
-			o.s.send(pkt, 0, { address: host, port: BEACON_PORT });
+			if (o.s.send(pkt, 0, dst) != length(pkt))
+				return [];
 		}
-		let end = now_ms() + (iv ?? IV_MS);
+		sent++;
+		let end = now_ms() + iv;
 		while (now_ms() < end) { socket.poll(end - now_ms(), ...pollset); drain(); }
 	}
 	let end = now_ms() + WAIT_MS;
 	while (now_ms() < end) { socket.poll(50, ...pollset); drain(); }
-	let res = [];
-	// 20-25 replies, some to packets past the 25th: the line lost packets, no freeze. Marked
-	// with LOSSY added (LuCI shows the count and "loss")
-	for (let o in socks) {
-		push(res, o.late && o.got >= FROZEN_MIN && o.got < PASS ? o.got + LOSSY : o.got);
-		o.s.close();
-	}
-	return res;
+	return map(socks, o => o.mask);
 }
 
-// a probe with neither a pass nor a freeze: the beacon may be limiting replies to an address
-// shared by many people behind the provider's NAT, or just paused. Once more, three times
-// slower; a freeze is counted in packets, not speed, so it still shows, and silence then is
-// still inconclusive on their own (busy beacon, filtering, or a fake).
-function probe_check(host, n, fake, ttl) {
-	let r = probe(host, n, fake, ttl, IV_MS);
-	if (count(r, 'pass') + count(r, 'frozen') == 0) {
-		sleep_ms(GAP_MS);
-		r = probe(host, n, fake, ttl, SLOW_IV_MS);
+function probe(host, fake, ttl, iv) {
+	let socks = [];
+	for (let i = 0; i < 2; i++) {
+		let s = socket.create(socket.AF_INET, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK);
+		if (!s) break;
+		if (!s.bind({ address: '0.0.0.0', port: 0 })) { s.close(); break; }
+		push(socks, { s, tag: chr(rand() % 256, rand() % 256), mask: 0 });
 	}
-	return r;
+	let masks = length(socks) == 2 ? probe_sockets(socks, host, fake, ttl, iv) : [];
+	for (let o in socks)
+		o.s.close();
+	return echo_round(masks);
+}
+
+// Retry once on fresh ports at a lower rate. Return the original round for the baseline report.
+function probe_check(host, fake, ttl, baseline) {
+	let fast = probe(host, fake, ttl, IV_MS);
+	if (!retry_beacon(fast.replies, baseline))
+		return fast;
+	sleep_ms(GAP_MS);
+	let slow = probe(host, fake, ttl, SLOW_IV_MS);
+	slow.fast_replies = fast.replies;
+	if (slow.cutoff != fast.cutoff)
+		slow.cutoff = 0;
+	return slow;
 }
 
 function load_state() {
@@ -219,7 +219,7 @@ function scan_ttl(r, host, fake, lo, hi, st) {
 		st.fake_now = r.fake;
 		save(st);
 		sleep_ms(GAP_MS);
-		return probe_check(host, 2, ttl ? fake : null, ttl ? ttl : null);
+		return probe_check(host, ttl ? fake : null, ttl ? ttl : null, false).replies;
 	});
 }
 
@@ -230,7 +230,7 @@ function run() {
 	let cur_ttl = +(uci.get('fnport', 'main', 'fake_ttl') ?? 3);
 	let rel = release_info();
 	let st = {
-		state: 'running', step: 'resolve', started: time(), policy: 3,
+		state: 'running', step: 'resolve', started: time(), policy: POLICY,
 		version: trim(readfile('/usr/share/fnport/version') ?? 'unknown'),
 		openwrt: rel.release, target: rel.target,
 		fake: fakes[0]?.name,
@@ -254,37 +254,34 @@ function run() {
 
 	// no fake: is there a freeze at all? The DPI's verdict differs per city, so ask each one
 	st.step = 'control'; st.control = []; save(st);
-	let host = null, worst = 0;
 	for (let ip in b.list) {
 		sleep_ms(GAP_MS);
-		let r = probe_check(ip, 2, null, null);
-		push(st.control, { city: city(ip), replies: r });
+		let r = probe_check(ip, null, null, true);
+		let control = { city: city(ip), replies: r.replies };
+		if (r.fast_replies) control.fast_replies = r.fast_replies;
+		if (r.cutoff) control.cutoff = r.cutoff;
+		push(st.control, control);
 		save(st);
-		if (count(r, 'frozen') > worst) { worst = count(r, 'frozen'); host = ip; }
 	}
-	let answered = filter(b.list, (ip, i) => length(st.control[i].replies) > 0 && count(st.control[i].replies, 'silent') < length(st.control[i].replies));
-	if (!length(answered)) return finish('no_reply');
+	let baseline = beacon_baseline(st.control);
+	if (baseline.index < 0)
+		return finish(baseline.verdict);
+	let host = b.list[baseline.index];
 
-	// nothing frozen, but not every beacon answered in full: the echo limits us or the link loses
-	// packets, and a freeze can hide behind that
-	if (!host && length(filter(st.control, c => count(c.replies, 'limited') > 0)))
-		return finish('unclear');
-
-	if (!host) {
+	if (baseline.verdict == 'no_freeze') {
 		// Same-beacon comparison only. Limited or mixed baselines are inconclusive.
 		if (fake) {
-			let target = filter(answered, (ip) => both_passed(st.control[index(b.list, ip)].replies))[0] ?? answered[0];
-			let baseline = st.control[index(b.list, target)].replies;
+			let control = st.control[baseline.index];
 			st.step = 'fake';
 			save(st);
 			sleep_ms(GAP_MS);
-			let replies = probe_check(target, 2, fake, cur_ttl);
-			let fv = compare_fake(baseline, replies);
-			st.fake_check = { city: city(target), control: baseline, ttl: cur_ttl, replies, verdict: fv };
+			let replies = probe_check(host, fake, cur_ttl, false).replies;
+			let fv = compare_fake(control.replies, replies);
+			st.fake_check = { city: control.city, control: control.replies, ttl: cur_ttl, replies, verdict: fv };
 			// When the current TTL kills flows on the beacon, scan lower TTLs (cur_ttl - 1 .. 1)
 			// with a confirmation round so a harmless shorter TTL can be recommended.
 			if (fv == 'kills' && cur_ttl > 1) {
-				st.beacon = city(target);
+				st.beacon = control.city;
 				st.ttl = [];
 				for (let t = cur_ttl - 1; t >= 1; t--) {
 					st.step = 'ttl';
@@ -292,10 +289,10 @@ function run() {
 					st.fake_now = st.fake;
 					save(st);
 					sleep_ms(GAP_MS);
-					let first = probe_check(target, 2, fake, t);
-					if (compare_fake(baseline, first) == 'harmless') {
+					let first = probe_check(host, fake, t, false).replies;
+					if (compare_fake(control.replies, first) == 'harmless') {
 						sleep_ms(GAP_MS);
-						let more = probe_check(target, 2, fake, t);
+						let more = probe_check(host, fake, t, false).replies;
 						let all = [ ...first, ...more ];
 						push(st.ttl, { ttl: t, replies: all });
 						save(st);
@@ -375,7 +372,7 @@ else if (cmd == 'apply') {
 	let st = load_state();
 	let t = +(st?.recommended_ttl ?? 0);
 	let can_apply = st?.verdict == 'fake_works' || (st?.verdict == 'no_freeze' && st?.fake_check?.lower_ttl == t);
-	if (st?.state != 'done' || st.policy != 3 || !can_apply || t < 1 || t > 16 || !measured_ttl(st, t)) {
+	if (st?.state != 'done' || st.policy != POLICY || !can_apply || t < 1 || t > 16 || !measured_ttl(st, t)) {
 		printf('%J\n', { error: 'nothing to apply' });
 		exit(1);
 	}

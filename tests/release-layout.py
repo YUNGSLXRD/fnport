@@ -38,7 +38,7 @@ class DownloadLayout(unittest.TestCase):
             z.writestr('fnport/fnport.exe', b'== sing-box\nGNU GENERAL PUBLIC LICENSE\nSource revision: c005f35300ce76427dc285481ec5695f5b179cd2')
 
     def checksums(self):
-        files = sorted(p for p in self.dist.iterdir() if p.name != 'SHA256SUMS.txt')
+        files = sorted(p for p in self.dist.iterdir() if p.is_file() and p.name != 'SHA256SUMS.txt')
         (self.dist / 'SHA256SUMS.txt').write_text(''.join(layout.sha256(p) + '  ' + p.name + '\n' for p in files))
 
     def test_compact_public_names_preserve_package_bytes(self):
@@ -69,6 +69,58 @@ class DownloadLayout(unittest.TestCase):
             layout.publish('v0.7.0')
         self.assertEqual({a['name'] for a in state['v0.7.0']['assets']}, {self.archive.name, *(p.name for p in public)})
         self.assertEqual(len(state['components-v0.7.0']['assets']), 22)
+
+    def test_revision_preserves_windows_and_cores_and_replaces_helpers(self):
+        self.dist.joinpath('fnport-connections-linux-arm64.tar.gz').write_bytes(b'new helper')
+        old = self.dist / 'previous'
+        old.mkdir()
+        version, technical = 'v0.7.0', 'components-v0.7.0'
+        state = {version: {}, technical: {}}
+        def asset(path):
+            return {'name': path.name, 'size': path.stat().st_size, 'digest': 'sha256:' + layout.sha256(path)}
+        for path in list(self.dist.iterdir()):
+            if path.is_file() and path.name.endswith(('.tar.gz', '.zip')):
+                target = old / path.name
+                target.write_bytes(path.read_bytes() if 'connections-linux' not in path.name else b'old helper')
+                tag = version if path == self.archive else technical
+                state[tag][path.name] = asset(target)
+        sums = old / 'SHA256SUMS.txt'
+        sums.write_text(''.join(layout.sha256(p) + '  ' + p.name + '\n' for p in old.iterdir()))
+        state[technical][sums.name] = asset(sums)
+        state[version]['openwrt-fnport-0.7.0-r1.apk'] = {'name': 'openwrt-fnport-0.7.0-r1.apk'}
+        state[technical]['fnport_0.7.0-r1_all.ipk'] = {'name': 'fnport_0.7.0-r1_all.ipk'}
+        self.archive.unlink()
+        events = []
+        def gh(*args):
+            action, tag = args[1], args[2]
+            if action == 'download':
+                dest = Path(args[args.index('--dir') + 1])
+                for i, arg in enumerate(args):
+                    if arg == '--pattern':
+                        for src in old.glob(args[i+1]):
+                            (dest / src.name).write_bytes(src.read_bytes())
+            elif action == 'upload':
+                for p in map(Path, args[args.index('--clobber')+1:]):
+                    self.assertFalse(p.name.endswith('.zip') or 'sing-box' in p.name or 'core-source' in p.name)
+                    state[tag][p.name] = asset(p)
+                    events.append(p.name)
+            elif action == 'delete-asset':
+                self.assertIn('-r1', args[3])
+                del state[tag][args[3]]
+            else:
+                self.assertEqual(action, 'edit')
+                self.assertNotIn('--target', args)
+            return ''
+        with patch.object(layout, 'ROOT', self.dist), patch.object(layout, 'gh', side_effect=gh), \
+                patch.object(layout, 'release', side_effect=lambda tag: {'assets': list(state[tag].values())}):
+            layout.prepare(version)
+            self.assertEqual((self.dist / 'fnport-connections-linux-arm64.tar.gz').read_bytes(), b'new helper')
+            layout.public_packages(version)
+            self.checksums()
+            layout.publish(version, revision=True)
+        self.assertEqual(len(events), 20)
+        self.assertEqual(len(state[version]), 7)
+        self.assertEqual(len(state[technical]), 22)
 
     def test_checksum_failure_prevents_remote_changes(self):
         layout.public_packages('v0.7.0')

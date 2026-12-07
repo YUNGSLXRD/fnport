@@ -6,6 +6,7 @@ const vm = require('node:vm');
 async function main() {
  const nodes = [], timers = [], notifications = [], pending = [];
  let failStart = true, inFlight = 0, maximumInFlight = 0;
+ let release = { tag_name: 'v0.7.0', html_url: 'release' };
  const context = vm.createContext({
   rpc: { declare: () => () => {} }, view: { extend: v => v },
   _: value => value,
@@ -21,7 +22,7 @@ async function main() {
    setInterval: fn => { timers.push(fn); return timers.length; },
    clearInterval: () => {}
   },
-  fetch: () => Promise.resolve({ json: () => Promise.resolve({ tag_name: 'v0.7.0', html_url: 'release' }) }),
+  fetch: () => Promise.resolve({ json: () => Promise.resolve(release) }),
   fs: { exec: (path, args) => {
    if (args[0] === 'start') {
     if (failStart) { failStart = false; return Promise.reject(new Error('RPC fixture')); }
@@ -65,6 +66,21 @@ async function main() {
  assert.deepEqual(notifications, ['danger', 'danger', 'info']);
  assert.equal(maximumInFlight, 1);
  assert.equal(button.disabled, false);
+ for (const name of ['openwrt-fnport-0.7.3-r2.apk', 'openwrt-fnport_0.7.3-r2_all.ipk']) {
+  release = { tag_name: 'v0.7.3', assets: [{name}, {name:'openwrt-fnport-0.8.0-r5.apk'}] };
+  for (const [version, expected] of [['0.7.3-r1', true], ['0.7.3-2', false], ['0.7.3-r10', false]]) {
+   const index = nodes.length;
+   page.renderUpdate({now:{version}}); await flush();
+   assert.equal(nodes.slice(index).some(n => n.tag === 'button'),expected,version);
+  }
+ }
+ const checker = fs.readFileSync('luci-app-fnport/htdocs/luci-static/resources/view/fnport/check.js', 'utf8');
+ const classify = vm.runInContext('(function(){' + checker.slice(0, checker.indexOf('function maskAddresses')) +
+  'return {verdictOf, lossOf};})()',context);
+ assert.equal(classify.verdictOf(2027), 'limited');
+ assert.equal(classify.verdictOf(1023), 'pass');
+ assert.equal(classify.lossOf({control:[{replies:[2027,2027]}]}), 0);
+ assert.equal(classify.lossOf({control:[{replies:[1023,2027]}]}), 23);
  console.log('LuCI update: one RPC at a time, one notification per attempt, retry after failure: passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

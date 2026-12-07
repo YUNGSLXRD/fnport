@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require fnport.ui as fp';
 'require fs';
 'require rpc';
 'require poll';
@@ -22,34 +23,29 @@ function isRunning(res) {
 	}
 }
 
-// only lines logged under the fnport tag: `logread -e` matches the word anywhere in any line
-var LINE_RE = /^\w{3} (\w{3} +\d+ [\d:]+) \d{4} [\w.]+ fnport(?:\[\d+\])?: (.*)$/;
-
-function parseLog(text) {
-	var st = { rows: [] };
-
-	(text || '').trim().split(/\n/).forEach(function(l) {
-		var lm = l.match(LINE_RE);
-		if (lm)
-			st.rows.push([ lm[1], lm[2] ]);
-	});
-
-	st.rows = st.rows.slice(-40).reverse();
-	return st;
-}
-
 var RELEASES = 'https://api.github.com/repos/YUNGSLXRD/fnport/releases/latest';
 
 function versionParts(v) {
-	return String(v || '').replace(/^v/, '').replace(/-.*$/, '').split('.').map(Number);
+	var m = String(v || '').match(/^v?(\d+)\.(\d+)\.(\d+)(?:-r?(\d+))?$/);
+	return m && m.slice(1).map(function(n) { return Number(n || 0); });
 }
 
 function newer(a, b) {
 	var x = versionParts(a), y = versionParts(b);
-	for (var i = 0; i < 3; i++)
-		if ((x[i] || 0) != (y[i] || 0))
-			return (x[i] || 0) > (y[i] || 0);
+	if (!x || !y) return false;
+	for (var i = 0; i < 4; i++)
+		if (x[i] != y[i]) return x[i] > y[i];
 	return false;
+}
+
+function packageVersion(rel) {
+	var tag = rel.tag_name.replace(/^v/, ''), best = tag;
+	(rel.assets || []).forEach(function(asset) {
+		var match = (asset.name || '').match(/^(?:openwrt-)?fnport[-_](\d+\.\d+\.\d+-r\d+)(?:_all\.ipk|\.apk)$/);
+		if (match && match[1].split('-')[0] === tag && newer(match[1], best))
+			best = match[1];
+	});
+	return best;
 }
 
 // what the user should do, from the service's own state and the last hours of statistics
@@ -99,19 +95,17 @@ function sumInto(acc, h) {
 }
 
 function statsTable(rows, firstTitle) {
-	var head = [ E('th', { 'class': 'th' }, firstTitle) ].concat(COLS.map(function(c) {
-		return E('th', { 'class': 'th' }, c[1]);
-	})).concat([ E('th', { 'class': 'th' }, _('Probed ports passing')) ]);
-
-	// seven columns do not fit a phone: let the table scroll instead of cutting it
-	return E('div', { 'style': 'overflow-x:auto' }, E('table', { 'class': 'table' }, [ E('tr', { 'class': 'tr table-titles' }, head) ].concat(rows.map(function(r) {
-		var v = r[1];
-		return E('tr', { 'class': 'tr' }, [ E('td', { 'class': 'td' }, [ r[0] ]) ].concat(COLS.map(function(c) {
-			return E('td', { 'class': 'td' }, [ String(v[c[0]] || 0) ]);
-		})).concat([ E('td', { 'class': 'td' }, [
-			v.tested ? '%d / %d (%d%%)'.format(v.good || 0, v.tested, Math.round(100 * (v.good || 0) / v.tested)) : '-'
-		]) ]));
-	}))));
+	var headers = [ firstTitle ].concat(COLS.map(function(c) { return c[1]; }), [ _('Probed ports passing') ]);
+	var body = rows.map(function(row) {
+		var v = row[1];
+		var values = [ row[0] ].concat(COLS.map(function(c) { return String(v[c[0]] || 0); }));
+		values.push(v.tested ? '%d / %d (%d%%)'.format(v.good || 0, v.tested, Math.round(100 * (v.good || 0) / v.tested)) : '–');
+		return E('tr', {}, values.map(function(value) { return E('td', {}, [ value ]); }));
+	});
+	return E('div', { 'class': 'fp-scroll' }, E('table', { 'class': 'fp-table' }, [
+		E('thead', {}, E('tr', {}, headers.map(function(title) { return E('th', { scope: 'col' }, [ title ]); }))),
+		E('tbody', {}, body)
+	]));
 }
 
 function renderStats(stats) {
@@ -143,7 +137,7 @@ function renderStats(stats) {
 function renderNow(running, stats) {
 	var n = (stats && stats.now) || {};
 	var rows = [
-		[ _('Service'), running
+		[ _('Service'), running == null ? _('Status unavailable') : running
 			? E('span', { 'style': 'color:green' }, _('running'))
 			: E('span', { 'style': 'color:red' }, _('not running')) ]
 	];
@@ -159,52 +153,48 @@ function renderNow(running, stats) {
 			rows.push([ _('Handshake probes'), _('paused until %s: the server limits replies to this address').format(clock(n.probe_off_until)) ]);
 		rows.push([ _('Version'), '%s, %s %s'.format(n.version, _('started at'), clock(n.started)) ]);
 	}
-	return E('table', { 'class': 'table' }, rows.map(function(r) {
-		return E('tr', { 'class': 'tr' }, [
-			E('td', { 'class': 'td left', 'width': '30%' }, [ r[0] ]),
-			E('td', { 'class': 'td left' }, [ r[1] ])
-		]);
-	}));
+	return fp.facts(rows);
+}
+
+function renderFlows(sample) {
+	if (!sample || !sample.available)
+		return E('p', {}, [ _('Game connection details are unavailable.') ]);
+	if (!sample.rows.length)
+		return E('p', {}, [ _('No active game connections on the selected devices.') ]);
+	var headers = [ _('Server'), _('City by IP'), _('Device'), _('Source port → WAN'), _('Packets ↑ / ↓'), _('State') ];
+	var rows = sample.rows.slice().sort(function(a, b) {
+		return a.server.localeCompare(b.server) || a.port - b.port || a.device.localeCompare(b.device) || a.local_port - b.local_port;
+	}).map(function(f) {
+		var city = fp.cityOf(f.server);
+		var values = [
+			f.server + ':' + f.port, city ? fp.cityName(city) : '–', f.device,
+			f.local_port + ' → ' + f.wan_port, f.out == null ? '–' : f.out + ' / ' + f.in_packets,
+			f.frozen ? _('Frozen flow') : (f.out == null ? '–' : (f.in_packets ? _('Has replies') : _('Awaiting reply')))
+		];
+		return E('tr', {}, values.map(function(value, i) {
+			return E('td', { 'data-label': headers[i] }, [ value ]);
+		}));
+	});
+	var nodes = [ E('table', { 'class': 'fp-table fp-flows' }, [
+		E('thead', {}, E('tr', {}, headers.map(function(title) { return E('th', { scope: 'col' }, [ title ]); }))),
+		E('tbody', {}, rows)
+	]) ];
+	if (sample.total > rows.length)
+		nodes.push(E('p', {}, [ _('Showing %d of %d connections.').format(rows.length, sample.total) ]));
+	return nodes;
 }
 
 return view.extend({
 	load: function() {
+		var service = L.resolveDefault(callServiceList('fnport').then(isRunning), null);
 		return Promise.all([
-			L.resolveDefault(callServiceList('fnport'), {}),
-			L.resolveDefault(fs.exec_direct('/sbin/logread', [ '-e', 'fnport' ]), ''),
-			L.resolveDefault(fs.read('/var/run/fnport-stats.json').then(JSON.parse), null)
+			service,
+			L.resolveDefault(fs.read('/var/run/fnport-stats.json').then(JSON.parse), null),
+			service.then(function(running) {
+				return running ? L.resolveDefault(fs.exec_direct('/usr/bin/ucode', [ '/usr/share/fnport/fnport-flows.uc' ], 'json'), null) : null;
+			}),
+			L.resolveDefault(fs.exec_direct('/usr/libexec/fnport-connectionsctl', [ 'overview' ], 'json'), {})
 		]);
-	},
-
-	renderStatus: function(data) {
-		var running = isRunning(data[0]);
-		var st = parseLog(data[1]);
-		var stats = data[2];
-
-		var log = E('table', { 'class': 'table' }, [
-			E('tr', { 'class': 'tr table-titles' }, [
-				E('th', { 'class': 'th', 'width': '20%' }, _('Time')),
-				E('th', { 'class': 'th' }, _('Event'))
-			])
-		].concat(st.rows.map(function(r) {
-			return E('tr', { 'class': 'tr' }, [
-				// arrays become text nodes; a plain string would be set as innerHTML
-				E('td', { 'class': 'td' }, [ r[0] ]),
-				E('td', { 'class': 'td' }, [ r[1] ])
-			]);
-		})));
-
-		var tips = hints(running, stats);
-		return E('div', {}, (tips.length ? [
-			E('h3', {}, _('Hints')),
-			E('ul', {}, tips.map(function(t) { return E('li', {}, [ t ]); }))
-		] : []).concat([
-			E('h3', {}, _('Now')),
-			renderNow(running, stats)
-		]).concat(renderStats(stats)).concat([
-			E('h3', {}, _('Recent events')),
-			log
-		]));
 	},
 
 	// a newer release: offer the installer, the same one the README runs
@@ -213,7 +203,7 @@ return view.extend({
 		if (!cur)
 			return box;
 		fetch(RELEASES).then(function(r) { return r.json(); }).then(function(rel) {
-			if (!rel || !rel.tag_name || !newer(rel.tag_name, cur))
+			if (!rel || !rel.tag_name || !newer(packageVersion(rel), cur))
 				return;
 			var log = E('pre', { 'style': 'display:none;max-height:12em;overflow:auto' });
 			var btn = E('button', { 'class': 'cbi-button cbi-button-apply' }, [ _('Update') ]);
@@ -249,7 +239,7 @@ return view.extend({
 			});
 
 			dom.content(box, E('div', { 'class': 'alert-message notice' }, [
-				E('p', {}, [ _('fnport %s is out (installed: %s).').format(rel.tag_name.replace(/^v/, ''), cur.replace(/-.*$/, '')), ' ',
+				E('p', {}, [ _('fnport %s is out (installed: %s).').format(packageVersion(rel), cur), ' ',
 					E('a', { 'href': rel.html_url, 'target': '_blank', 'rel': 'noopener noreferrer' }, [ _('What is new') ]) ]),
 				btn, log
 			]));
@@ -258,18 +248,46 @@ return view.extend({
 	},
 
 	render: function(data) {
-		var container = E('div', {}, this.renderStatus(data));
+		var game = E('div'), tunnel = E('div'), flows = E('div'), history = E('div'), tips = E('div');
+		var previous = {};
+		function update(key, node, value, render) {
+			var serialized = JSON.stringify(value);
+			if (previous[key] !== serialized) {
+				dom.content(node, render());
+				previous[key] = serialized;
+			}
+		}
+		function refresh(d) {
+			var running = d[0], stats = d[1], sample = d[2], st = d[3] || {};
+			update('service', game, [ running, stats && stats.now ], function() { return renderNow(running, stats); });
+			update('tunnel', tunnel, st, function() {
+				var items = [ fp.connectionFacts(st) ];
+				if (st.error)
+					items.push(E('p', {}, [ fp.errorText(st.error) ]));
+				return items;
+			});
+			var current = running ? sample : null;
+			update('flows', flows, [ running, current ], function() {
+				return running === false ? E('p', {}, [ _('The game service is stopped.') ]) : renderFlows(current);
+			});
+			update('hours', history, stats && stats.hours, function() { return renderStats(stats); });
+			var messages = hints(running, stats);
+			update('tips', tips, messages, function() {
+				return messages.map(function(t) { return E('p', { 'class': 'alert-message warning' }, [ t ]); });
+			});
+		}
+		refresh(data);
+		poll.add(L.bind(function() { return this.load().then(refresh); }, this), 5);
 
-		poll.add(L.bind(function() {
-			return this.load().then(L.bind(function(d) {
-				dom.content(container, this.renderStatus(d));
-			}, this));
-		}, this), 5);
-
-		return E('div', {}, [
-			E('h2', {}, _('fnport status')),
-			this.renderUpdate(data[2]),
-			container
+		return fp.page([
+			E('h2', {}, [ _('fnport overview') ]),
+			this.renderUpdate(data[1]), tips,
+			E('div', { 'class': 'fp-summary-grid' }, [
+				E('section', { 'class': 'fp-panel' }, [ E('h3', {}, [ 'Fortnite' ]), game ]),
+				E('section', { 'class': 'fp-panel' }, [ E('h3', {}, [ 'WARP / VPN' ]), tunnel ])
+			]),
+			E('section', { 'class': 'fp-panel' }, [ E('h3', {}, [ _('Active game connections') ]), flows ]),
+			E('details', { 'class': 'fp-history fp-panel' }, [ E('summary', {}, [ _('Game connection history') ]), history ])
 		]);
 	},
 

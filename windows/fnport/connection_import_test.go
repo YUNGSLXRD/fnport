@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 	"io"
 	"net"
 	"net/netip"
@@ -15,6 +14,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
+	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
 
 func TestImportVLESSAndEpicSelection(t *testing.T) {
@@ -121,10 +123,10 @@ func importedVLESSRoundTrip(t *testing.T, domain bool) {
 	if !ready {
 		t.Fatal("test VLESS listener unavailable")
 	}
-	bootstrap := &nodeDNS{}
+	bootstrap := &vpn.NodeDNS{}
 	if domain {
 		address = net.JoinHostPort("node.example", strconv.Itoa(port))
-		bootstrap.lookup = func(_ context.Context, name string) []netip.Addr {
+		bootstrap.Lookup = func(_ context.Context, name string) []netip.Addr {
 			if name != "node.example" {
 				return nil
 			}

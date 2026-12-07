@@ -17,11 +17,16 @@
 // as they are until a frozen one shows up. What it learnt about the network (standby,
 // a harmful fake, the fake that works) is kept per network across restarts.
 
+import { as_list, parse_range, device_spec, is_device, game_port, int2ip, frozen_flow } from './fnport-game-config.uc';
 import * as socket from 'socket';
 import { rand } from 'math';
 import { popen, readfile, writefile, rename, mkdir } from 'fs';
 import { cursor } from 'uci';
-import { summarize_probes } from './fnport-udp-policy.uc';
+import { record_echo, ECHO_PKTS } from './fnport-echo.uc';
+import {
+	PROBE_PASS, FROZEN_MIN, summarize_probes, handshake_limit, available_port,
+	parse_game_flow, flow_key, observe_flow, repeated_stop, can_remap, record_remap
+} from './fnport-udp-policy.uc';
 
 // interface names only: it ends up in a shell command
 const WAN_DEV = match(ARGV[0] ?? '', /^[A-Za-z0-9._@-]{1,15}$/) ? ARGV[0] : null;
@@ -40,17 +45,6 @@ function num(opt, dflt, lo, hi) {
 	return (v < lo || v > hi) ? dflt : v;
 }
 
-function as_list(v) {
-	return v == null ? [] : (type(v) == 'array' ? v : [ v ]);
-}
-
-function parse_range(r) {
-	let m = match(`${r}`, /^([0-9]{1,5})(-([0-9]{1,5}))?$/);
-	if (!m) return null;
-	let lo = +m[1], hi = +(m[3] ?? m[1]);
-	return (lo >= 1 && hi <= 65535 && lo <= hi) ? [ lo, hi ] : null;
-}
-
 // the fake is read as root and sent to the network: only our own small files
 function load_fake(path) {
 	if (!path) return null;
@@ -67,44 +61,11 @@ function load_fake(path) {
 	return d;
 }
 
-function ipv4(a) {
-	let m = match(`${a}`, /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
-	return m && +m[1] <= 255 && +m[2] <= 255 && +m[3] <= 255 && +m[4] <= 255;
-}
-
-function ip2int(a) {
-	let o = map(split(a, '.'), x => +x);
-	return ((o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]) & 0xffffffff;
-}
-
-function int2ip(n) {
-	return sprintf('%d.%d.%d.%d', (n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255);
-}
-
-// a game device is an address or a subnet (a virtual machine's host-only network: whatever
-// address the PC took there). Wider than /16 is a typo, not a set of game devices
-function device_spec(a) {
-	let m = match(`${a}`, /^([0-9.]+)(\/([0-9]{1,2}))?$/);
-	if (!m || !ipv4(m[1])) return null;
-	let len = m[3] != null ? +m[3] : 32;
-	if (len < 16 || len > 32) return null;
-	let mask = (0xffffffff << (32 - len)) & 0xffffffff;
-	let net = ip2int(m[1]) & mask;
-	return { text: len == 32 ? m[1] : `${int2ip(net)}/${len}`, net, mask, len };
-}
-
 // duplicates would make the interval set refuse the whole element list
 let seen_dev = {};
 const DEVICES = filter(map(as_list(cfg('device')), device_spec), d => d && !seen_dev[d.text] && (seen_dev[d.text] = true));
 const PCS = map(DEVICES, d => d.text);
 
-function is_device(a) {
-	if (!ipv4(a)) return false;
-	let n = ip2int(a);
-	for (let d in DEVICES)
-		if ((n & d.mask) == d.net) return true;
-	return false;
-}
 const PORT_RANGES = filter(map(as_list(cfg('port_range', [ '9000-9999', '15000-15999' ])), parse_range), r => r);
 const PAIR_FROM = parse_range(cfg('pair_from', ''));
 const PAIR_OFFSET = num('pair_offset', 0, -65535, 65535);
@@ -114,13 +75,9 @@ const MAX_ROUNDS = num('max_rounds', 8, 1, 16);      // rounds per flow when mos
 const PROBE_BUDGET = num('probe_budget', 24, 4, 120);  // probe sockets per minute, all servers together
 const LIMIT_HOLDOFF = 900;                   // seconds to avoid handshake probes after the server limited us
 const GOOD_TTL = num('verdict_ttl', 90, 10, 900);  // verdicts drift within ~10-20 min
-const PROBE_PKTS = 30;        // TSPU stops replies at 25, so more than 25 means no freeze;
-const PROBE_PASS = 26;        // the margin is for loss on poor links, not for the DPI
-const FROZEN_MIN = 20;        // a freeze stops at 24-25; far fewer is the server limiting or loss
+const PROBE_PKTS = ECHO_PKTS;
 const PROBE_IV_MS = 30;       // per-socket spacing; denser bursts get rate-limited by the server
 const PROBE_WAIT_MS = 400;
-const FREEZE_OUT = 60;        // flow counts as frozen: >= this many packets out ...
-const FREEZE_IN = 26;         // ... while replies stay at or below this
 const PORT_MIN = 20000, PORT_RANGE = 40000;
 // the first fake is used; the others are spares for when it stops working here
 const FAKES = map(filter(map(as_list(cfg('whitelist_fake', null)), p => ({ path: `${p}`, data: load_fake(p) })), f => f.data != null),
@@ -140,12 +97,6 @@ const MEMORY = '/etc/fnport/memory.json';         // what was learnt per network
 const STATS_HOURS = 168;
 const VERSION = trim(readfile('/usr/share/fnport/version') ?? 'unknown');
 
-function game_port(p) {
-	for (let r in PORT_RANGES)
-		if (p >= r[0] && p <= r[1]) return true;
-	return false;
-}
-
 // first packet of the Unreal stateless handshake, as sent by the client
 let HANDSHAKE = chr(0x47, 0x1a, 0x20, 0x00, 0x00, 0x70, 0x67, 0xb5, 0x5a, 0x05);
 for (let i = 0; i < 28; i++) HANDSHAKE += chr(0);
@@ -156,8 +107,7 @@ let game_probe_off_until = 0; // Epic caps handshake replies per source IP when 
 let budget_window = 0, budget_used = 0, budget_warned = false;  // probing too much gets our address punished by the DPI
 let last_alive = 0;
 let last_check = 0;
-let reported = {};            // "ip|wanport" -> true, frozen flows already handled
-let remaps = {};              // "pc|cport|ip|sport" -> remap attempts
+let flows = {};               // "pc|cport|ip|sport" -> current conntrack observation and remaps
 let fake_off_until = 0;       // some ISPs kill a whole flow once their DPI sees the fake
 let fake_idx = 0;             // which of FAKES is in use
 let fake_tries = 0, fake_good = 0;  // probe sockets with the current fake and how many passed
@@ -220,8 +170,9 @@ function log(msg) {
 
 function nft(cmds) {
 	let p = popen('nft -f - 2>&1', 'w');
+	if (!p) return false;
 	p.write(join('\n', cmds) + '\n');
-	p.close();
+	return p.close() == 0;
 }
 
 function wan_ip() {
@@ -351,22 +302,22 @@ function probe(host, dport, ports, qos, nofake, ttl_override) {
 		let s = socket.create(socket.AF_INET, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK);
 		if (!s) continue;
 		if (!s.bind({ address: '0.0.0.0', port: p })) { s.close(); continue; }
-		push(socks, { s, p, tag: chr(rand() % 256, rand() % 256), got: 0, late: false });
+		push(socks, { s, p, tag: chr(rand() % 256, rand() % 256), got: 0, echoes: 0, incomplete: false });
 	}
+	if (!length(socks)) return {};
 	let pollset = map(socks, o => [ o.s, socket.POLLIN ]);
 	let faked = false;
 	for (let o in socks)
 		if (!nofake && send_fake(o.s, host, dport, ttl_override)) faked = true;
 	if (faked) socket.poll(FAKE_GAP_MS);
 	// count only replies from the probed server: the sockets listen on all addresses
-	let drain = () => {
+	let drain = (sent) => {
 		for (let o in socks) {
 			let d, from = {};
 			while ((d = o.s.recv(2048, 0, from)) != null && length(d) > 0)
-				if (from.address == host && from.port == dport && (!qos || substr(d, 0, 2) == o.tag)) {
-					o.got++;
-					if (qos && length(d) >= 4 && ((ord(d, 2) << 8) | ord(d, 3)) >= 25)
-						o.late = true;
+				if (from.address == host && from.port == dport) {
+					if (qos) o.echoes = record_echo(o.echoes, o.tag, d, sent);
+					else o.got++;
 				}
 		}
 	};
@@ -378,16 +329,17 @@ function probe(host, dport, ports, qos, nofake, ttl_override) {
 				for (let j = 0; j < 10; j++) pkt += chr(rand() % 256);
 				pkt += chr(0xaa, 0xaa, 0xaa, 0xaa, 0xbb, 0xbb, 0xbb, 0xbb);
 			}
-			o.s.send(pkt, 0, { address: host, port: dport });
+			if (o.s.send(pkt, 0, { address: host, port: dport }) != length(pkt))
+				o.incomplete = true;
 		}
 		let end = now_ms() + PROBE_IV_MS;
-		while (now_ms() < end) { socket.poll(end - now_ms(), ...pollset); drain(); }
+		while (now_ms() < end) { socket.poll(end - now_ms(), ...pollset); drain(i + 1); }
 	}
 	let end = now_ms() + PROBE_WAIT_MS;
-	while (now_ms() < end) { socket.poll(50, ...pollset); drain(); }
+	while (now_ms() < end) { socket.poll(50, ...pollset); drain(PROBE_PKTS); }
 	let res = {};
 	for (let o in socks) {
-		res[o.p] = o.late && o.got >= FROZEN_MIN && o.got < PROBE_PASS ? o.got + 1000 : o.got;
+		if (!o.incomplete) res[o.p] = qos ? o.echoes : o.got;
 		o.s.close();
 	}
 	return res;
@@ -403,7 +355,7 @@ function ttl_candidates(cur, max_ttl) {
 	return out;
 }
 
-function search_ttl(ip, dport, t, cur_silent) {
+function search_ttl(ip, dport, t, cur_silent, used) {
 	if (time() < search_after)
 		return false;
 	search_after = time() + 120;
@@ -411,10 +363,7 @@ function search_ttl(ip, dport, t, cur_silent) {
 	let max_ttl = FAKE_TTL + 2 > 16 ? 16 : FAKE_TTL + 2;
 	let answered = 0;
 	for (let ttl in ttl_candidates(cur, max_ttl)) {
-		if (budget_used + 1 > PROBE_BUDGET)
-			break;
-		budget_used += 1;
-		let c = fresh_ports(t, 1);
+		let c = probe_ports(t, 1, used);
 		if (!length(c))
 			break;
 		t.tried[c[0]] = true;
@@ -444,12 +393,28 @@ function search_ttl(ip, dport, t, cur_silent) {
 	return false;
 }
 
-function fresh_ports(t, n) {
+function fresh_ports(t, n, used) {
 	let cand = [];
 	while (length(cand) < n) {
 		let p = PORT_MIN + rand() % PORT_RANGE;
-		if (!t.tried[p] && !(p in cand)) push(cand, p);
+		if (!t.tried[p] && !used?.[p] && !(p in cand)) push(cand, p);
 	}
+	return cand;
+}
+
+// Spend the budget on complete packet trains. Controls that require two
+// responding ports only start when both sockets fit.
+function probe_ports(t, want, used, require_all) {
+	if (time() - budget_window >= 60) { budget_window = time(); budget_used = 0; budget_warned = false; }
+	let left = PROBE_BUDGET - budget_used;
+	if (left <= 0) {
+		if (!budget_warned) log(sprintf('probe budget exhausted (%d/min), no new probes until the next window', PROBE_BUDGET));
+		budget_warned = true;
+		return [];
+	}
+	if (require_all && left < want) return [];
+	let cand = fresh_ports(t, left < want ? left : want, used);
+	budget_used += length(cand);
 	return cand;
 }
 
@@ -488,7 +453,7 @@ function learn(results, with_fake) {
 }
 
 // make sure we know at least `want` good source ports for ip:dport
-function refresh_target(ip, dport, want) {
+function refresh_target(ip, dport, want, used) {
 	let key = `${ip}|${dport}`;
 	let t = targets[key];
 	if (!t || time() - t.ts > GOOD_TTL)
@@ -499,37 +464,37 @@ function refresh_target(ip, dport, want) {
 			tried: {},
 			silent_rounds: 0,
 			bad_rounds: 0,
+			answered: false,
+			pause_until: 0,
 			mode: time() < game_probe_off_until ? (fake_on() ? 'blind' : 'qos') : 'game'
 		};
+	if (!fake_on()) t.good = filter(t.good, p => t.source[p] != 'untested');
 	if (length(t.good) >= want) return t;
+	if (t.mode == 'game' && time() < game_probe_off_until)
+		t.mode = fake_on() ? 'blind' : 'qos';
 
 	// the server does not answer probes: hand out untested ports. The fake sent before
 	// the flow does the work, and a flow that freezes anyway gets remapped.
 	if (t.mode == 'blind' && !fake_on())
 		t.mode = 'qos';  // untested ports only make sense with the fake
 	if (t.mode == 'blind') {
-		let cand = fresh_ports(t, want - length(t.good));
+		let cand = fresh_ports(t, want - length(t.good), used);
 		for (let p in cand) { t.tried[p] = true; t.source[p] = 'untested'; push(t.good, p); }
 		log(sprintf('server %s:%d does not answer probes, untested ports %s', ip, dport, join(' ', cand)));
 		return t;
 	}
 
 	let qos = (t.mode == 'qos');
-	let n = qos ? qos_batch() : GAME_BATCH;
-	if (time() - budget_window >= 60) { budget_window = time(); budget_used = 0; budget_warned = false; }
-	if (budget_used + n > PROBE_BUDGET) {
-		if (!budget_warned) log(sprintf('probe budget exhausted (%d/min), no new probes until the next window', PROBE_BUDGET));
-		budget_warned = true;
-		return t;
-	}
-	budget_used += n;
-	let cand = fresh_ports(t, n);
+	if (!qos && now_ms() < t.pause_until) return t;
+	let requested = qos ? qos_batch() : GAME_BATCH;
+	let cand = probe_ports(t, requested, used);
+	if (!length(cand)) return t;
 	let t0 = now_ms();
 	let with_fake = fake_on();
 	let res = probe(ip, qos ? QOS_PORT : dport, cand, qos);
-	let summary = summarize_probes(cand, res);
-	let fresh = summary.passing, frozen = summary.frozen, silent = summary.silent, counts = summary.counts;
-	for (let p in cand)
+	let summary = summarize_probes(cand, res, qos);
+	let fresh = summary.passing, frozen = summary.frozen, silent = summary.silent;
+	for (let p in summary.attempted)
 		t.tried[p] = true;
 	for (let p in fresh) {
 		push(t.good, p);
@@ -539,21 +504,38 @@ function refresh_target(ip, dport, want) {
 		ip, dport, qos ? 'qos' : 'game port', length(fresh), frozen, silent, summary.limited, summary.socket_errors, now_ms() - t0));
 	stat('tested', length(summary.attempted));
 	stat('good', length(fresh));
-	if (!length(summary.attempted))
-		return t;
+	if (summary.cutoff > 0)
+		log(sprintf('qos echo %s:%d: repeated cutoff after reply %d, passing port beyond cutoff: %s',
+			ip, dport, summary.cutoff, summary.prefer_beyond ? 'yes' : 'no'));
+	if (!length(summary.attempted)) return t;
+	let all_silent = silent == length(summary.attempted);
+	if (!qos && !all_silent) t.answered = true;
+	if (length(fresh)) t.bad_rounds = t.silent_rounds = 0;
+	if (!qos && length(summary.attempted) < requested)
+		return t;  // individual verdicts stand; a short round cannot drive game-wide decisions
 	if (!qos)
 		learn(map(summary.attempted, p => res[p]), with_fake);
-
-	if (length(fresh) > 0)
-		t.bad_rounds = 0;
+	if (!qos && all_silent && t.answered) {
+		t.bad_rounds = t.silent_rounds = 0;
+		t.pause_until = now_ms() + 1000;
+		log(sprintf('game port %s:%d went quiet after answering, pausing handshake probes', ip, dport));
+		return t;
+	}
+	let limit = !qos ? handshake_limit(summary) : null;
+	if (limit != null) {
+		game_probe_off_until = time() + LIMIT_HOLDOFF;
+		t.mode = fake_on() ? 'blind' : 'qos';
+		log(sprintf('handshake probes to %s:%d all stopped at %d replies, %s for %d min',
+			ip, dport, limit, fake_on() ? 'untested ports' : 'using qos echo', LIMIT_HOLDOFF / 60));
+		return refresh_target(ip, dport, want, used);
+	}
 
 	// everything passes with the fake: maybe nothing freezes here at all. Two ports without
 	// it now and then tell; passing ports are good ports either way
-	if (!qos && STANDBY && fake_on() && pass_streak >= CONTROL_STREAK && time() >= control_after &&
-	    budget_used + 2 <= PROBE_BUDGET) {
+	let cc = !qos && STANDBY && fake_on() && pass_streak >= CONTROL_STREAK && time() >= control_after
+		? probe_ports(t, 2, used, true) : [];
+	if (length(cc)) {
 		pass_streak = 0;
-		budget_used += 2;
-		let cc = fresh_ports(t, 2);
 		let r = probe(ip, dport, cc, false, true);
 		let vals = map(cc, p => r[p] ?? 0);
 		for (let p in cc) {
@@ -564,14 +546,16 @@ function refresh_target(ip, dport, want) {
 			}
 		}
 		log(sprintf('control without the fake %s:%d: %s replies', ip, dport, join(', ', vals)));
-		learn(vals, false);
-		if (!standby && length(filter(vals, v => v >= PROBE_PASS)) < 2)
-			control_after = time() + CONTROL_HOLDOFF;
+		if (length(keys(r)) == length(cc)) {
+			learn(vals, false);
+			if (!standby && length(filter(vals, v => v >= PROBE_PASS)) < length(cc))
+				control_after = time() + CONTROL_HOLDOFF;
+		}
 	}
 
 	// when no port passed two rounds running, check adjacent TTLs (DPI reach can shift over an evening)
-	if (!qos && !length(fresh) && fake_on() && ++t.bad_rounds >= 2) {
-		if (search_ttl(ip, dport, t, silent == length(summary.attempted))) {
+	if (!qos && !length(fresh) && fake_on() && (frozen > 0 || all_silent) && ++t.bad_rounds >= 2) {
+		if (search_ttl(ip, dport, t, all_silent, used)) {
 			t.bad_rounds = 0;
 			return t;
 		}
@@ -579,14 +563,14 @@ function refresh_target(ip, dport, want) {
 
 	// no reply at all with the fake: maybe it is the fake that gets the flow killed (some ISPs drop
 	// flows once their DPI sees QUIC). Two passing control ports without it are required before disabling the fake.
-	if (!qos && silent == length(summary.attempted) && fake_on() && budget_used + 2 <= PROBE_BUDGET) {
-		budget_used += 2;
-		let control = fresh_ports(t, 2);
+	let control = !qos && all_silent && fake_on() ? probe_ports(t, 2, used, true) : [];
+	if (length(control)) {
 		for (let p in control)
 			t.tried[p] = true;
 		let control_replies = probe(ip, dport, control, false, true);
 		let passed = filter(control, p => control_replies[p] >= PROBE_PASS);
-		learn(map(control, p => control_replies[p] ?? 0), false);
+		if (length(keys(control_replies)) == length(control))
+			learn(map(control, p => control_replies[p]), false);
 		// only a port passing without the fake proves the fake is the problem. A freeze without it
 		// (20-25 replies) says the fake is needed, and the silence with it was the server's pause
 		if (length(passed) == 2) {
@@ -605,58 +589,59 @@ function refresh_target(ip, dport, want) {
 
 	// server ignores handshakes: fall back to its QoS echo. With the fake a QoS verdict says
 	// nothing about the game flow, so retry the game port once, then go blind.
-	if (!qos && silent == length(summary.attempted)) {
+	if (!qos && all_silent) {
 		if (!fake_on()) t.mode = 'qos';
 		else if (++t.silent_rounds >= 2) t.mode = 'blind';
 	}
 	else
 		t.silent_rounds = 0;
 
-	// every port stopped at the same count: that is the server capping handshake replies
-	// for our address, not the DPI (whose verdict differs per port). Stop handshake probes.
-	if (!qos && !length(fresh) && length(summary.attempted) >= 6 && frozen + summary.limited == length(summary.attempted) && length(keys(counts)) == 1) {
-		game_probe_off_until = time() + LIMIT_HOLDOFF;
-		t.mode = fake_on() ? 'blind' : 'qos';
-		log(sprintf('server limits handshake replies (all ports got %s), %s for %d min',
-			keys(counts)[0], fake_on() ? 'untested ports' : 'using qos echo', LIMIT_HOLDOFF / 60));
-		return refresh_target(ip, dport, want);
-	}
 	return t;
 }
 
 // move a frozen flow to a fresh source port preceded by the fake. The PC keeps its socket,
 // only the address the server sees changes; a frozen flow is lost anyway.
-function remap(pc, cport, ip, sport) {
+function remap(state, key, early) {
+	let flow = state.sample;
+	let pc = flow.device, cport = flow.local_port, ip = flow.server, sport = flow.port;
 	let wan = wan_ip();
-	if (!wan) return;
+	if (!wan) return false;
 	let t = targets[`${ip}|${sport}`];
-	let used = {}, mapped = false;
+	if (t && time() - t.ts > GOOD_TTL) t = null;
+	let used = { ...state.used }, mapped = false;
 	for (let e in list_elems('map', 'assign')) {
 		let k = elem_key(e[0]), v = elem_key(e[1]);
 		if (k[0] != ip || k[2] != sport) continue;
 		used[v[1]] = true;
 		if (k[1] == cport) mapped = true;
 	}
-	let pick = null;
-	if (t)
-		for (let p in t.good)
-			if (!used[p]) { pick = p; break; }
+	let pick = available_port(t, used, fake_on());
 	if (pick == null) {
-		pick = fresh_ports(t ?? { tried: {} }, 1)[0];
+		pick = fresh_ports(t ?? { tried: {} }, 1, used)[0];
 		if (t) t.tried[pick] = true;
 	}
 	fake_from(pick, ip, sport);
+	// Another reply may have arrived while choosing and preparing a port.
+	let latest = null;
+	for (let line in device_conntrack()) {
+		let next = parse_game_flow(line);
+		if (next && flow_key(next) == key) { latest = next; break; }
+	}
+	if (!can_remap(state, latest) || (early && !repeated_stop(state, now_ms()))) return null;
+
 	let tuple = `${ip} . ${cport} . ${sport}`;
 	let cmds = [];
 	if (mapped) push(cmds, `delete element ip fnport assign { ${tuple} }`);
 	push(cmds, `add element ip fnport assign { ${tuple} : ${wan} . ${pick} }`);
 	push(cmds, `add element ip fnport assigned { ${tuple} }`);
-	nft(cmds);
+	if (!nft(cmds)) return false;
 	// the PC's next packet creates a new conntrack entry, which takes the new mapping
-	system(`conntrack -D -p udp --orig-src ${pc} --orig-port-src ${cport} --orig-dst ${ip} --orig-port-dst ${sport} >/dev/null 2>&1`);
+	if (system(`conntrack -D -p udp --orig-src ${pc} --orig-port-src ${cport} --orig-dst ${ip} --orig-port-dst ${sport} >/dev/null 2>&1`) != 0)
+		return false;
 	log(sprintf('flow %s:%d (pc:%d) remapped -> wan port %d (attempt %d, source %s)',
-		ip, sport, cport, pick, remaps[`${pc}|${cport}|${ip}|${sport}`], t?.source?.[pick] ?? 'untested'));
+		ip, sport, cport, pick, state.attempts + 1, t?.source?.[pick] ?? 'untested'));
 	stat('remaps');
+	return { wan, wan_port: pick };
 }
 
 // conntrack lines of the game devices: grep narrows by whole octets, is_device() decides
@@ -665,18 +650,22 @@ function device_pattern() {
 		: 'src=' + join('.', slice(split(int2ip(d.net), '.'), 0, int(d.len / 8))) + '.'));
 }
 
+function device_conntrack() {
+	return split(sh(`grep -E "${device_pattern()}" /proc/net/nf_conntrack`), '\n');
+}
+
 // a VPN on the game device sends the game past fnport: spot one so the status page can say so
 const VPN_PORTS = { '51820': 'WireGuard', '2408': 'WARP', '500': 'IPsec', '4500': 'IPsec', '1194': 'OpenVPN', '1701': 'L2TP' };
 function check_vpn() {
 	if (time() - last_vpn_check < 60) return;
 	last_vpn_check = time();
 	let found = null;
-	for (let line in split(sh(`grep -E "${device_pattern()}" /proc/net/nf_conntrack`), '\n')) {
+	for (let line in device_conntrack()) {
 		if (index(line, ' udp ') < 0) continue;
 		let src = match(line, /src=([0-9.]+)/), dst = match(line, /dst=([0-9.]+)/);
 		let dp = match(line, /dport=([0-9]+)/), by = match(line, /bytes=([0-9]+).*bytes=([0-9]+)/);
 		// a VPN in use moves megabytes; phones keep an idle IPsec link to the operator for Wi-Fi calls
-		if (!src || !dst || !dp || !by || +by[1] + +by[2] < 2000000 || !is_device(src[1])) continue;
+		if (!src || !dst || !dp || !by || +by[1] + +by[2] < 2000000 || !is_device(src[1], DEVICES)) continue;
 		// WARP also runs over QUIC (443) to its own addresses
 		let kind = VPN_PORTS[dp[1]] ?? ((dp[1] == '443' && match(dst[1], /^162\.159\.(19[2-9])\./)) ? 'WARP' : null);
 		if (kind) { found = { device: src[1], kind }; break; }
@@ -693,33 +682,43 @@ function check_vpn() {
 function check_frozen() {
 	if (time() - last_check < 2) return;
 	last_check = time();
-	for (let line in split(sh(`grep -E "${device_pattern()}" /proc/net/nf_conntrack`), '\n')) {
-		if (index(line, ' udp ') < 0) continue;
-		let src = match(line, /src=([0-9.]+)/), cp = match(line, /sport=([0-9]+)/);
-		let dst = match(line, /dst=([0-9.]+)/), sp = match(line, /dport=([0-9]+)/);
-		let pk = match(line, /packets=([0-9]+).*packets=([0-9]+)/);
-		let wp = match(line, /dport=[0-9]+ .*dport=([0-9]+)/);
-		if (!src || !cp || !dst || !sp || !pk || !wp || !is_device(src[1])) continue;
-		let sport = +sp[1];
-		if (!game_port(sport)) continue;
-		let ip = dst[1], wport = +wp[1], out = +pk[1], inn = +pk[2];
-		let rkey = `${ip}|${wport}`;
-		if (out < FREEZE_OUT || inn > FREEZE_IN || reported[rkey]) continue;
-		reported[rkey] = true;
+	let now = now_ms(), seen = {};
+	for (let line in device_conntrack()) {
+		let flow = parse_game_flow(line);
+		if (!flow || !is_device(flow.device, DEVICES) || !game_port(flow.port, PORT_RANGES)) continue;
+		let key = flow_key(flow);
+		let state = seen[key] = observe_flow(flows[key], flow, now);
+		if (flow.out == null) continue;
+		let ip = flow.server, sport = flow.port, wport = flow.wan_port, out = flow.out, inn = flow.in_packets;
+		let frozen = frozen_flow(out, inn);
+		let early = !frozen && repeated_stop(state, now);
+		if (state.handled || (!frozen && !early)) continue;
+		set_standby(false, sprintf('%s:%d', ip, sport));
+		nofake_tries = nofake_good = 0;
+		let next = false;
+		if (state.attempts < MAX_REMAPS) {
+			next = remap(state, key, early);
+			if (next == null) continue;
+			state.attempts++;
+		}
+		state.handled = true;
 		let t = targets[`${ip}|${sport}`];
 		if (t) {
 			t.good = filter(t.good, p => p != wport);
 			t.tried[wport] = true;
 		}
-		log(sprintf('frozen flow %s:%d via wan port %d (out %d, in %d) - port dropped', ip, sport, wport, out, inn));
+		if (next && record_remap(state, next, now_ms(), GOOD_TTL * 1000))
+			log(sprintf('flow %s:%d stopped after %d replies on two WAN ports', ip, sport, inn));
+		log(sprintf('frozen flow %s:%d via wan port %d (out %d, in %d)%s - port dropped',
+			ip, sport, wport, out, inn, early ? ', repeated stop' : ''));
 		stat('frozen');
-		set_standby(false, sprintf('%s:%d', ip, sport));
-		nofake_tries = nofake_good = 0;
-		let fkey = `${src[1]}|${+cp[1]}|${ip}|${sport}`;
-		remaps[fkey] = (remaps[fkey] ?? 0) + 1;
-		if (remaps[fkey] <= MAX_REMAPS)
-			remap(src[1], +cp[1], ip, sport);
 	}
+	// A successful remap may be between entries when sampled. Keep its cap
+	// until the expected WAN port appears or until its verdict expires.
+	for (let key in keys(flows))
+		if (!seen[key] && now < (flows[key].next?.until ?? 0))
+			seen[key] = flows[key];
+	flows = seen;
 }
 
 function keep_alive() {
@@ -772,9 +771,15 @@ while (true) {
 			for (let round = 0; round < MAX_ROUNDS && pick == null && wan && !standby; round++) {
 				let previous_ts = targets[key]?.ts;
 				let before = length(keys(targets[key]?.tried ?? {}));
-				let t = refresh_target(ip, sport, length(keys(used[key])) + 1 + round);
-				for (let p in t.good)
-					if (!used[key][p]) { pick = p; break; }
+				let t = targets[key];
+				if (t && time() - t.ts > GOOD_TTL) t = null;
+				if (t)
+					pick = available_port(t, used[key], fake_on());
+				if (pick == null) {
+					let busy = length(filter(t?.good ?? [], p => used[key][p]));
+					t = refresh_target(ip, sport, busy + 1, used[key]);
+					pick = available_port(t, used[key], fake_on());
+				}
 				keep_alive();
 				if (pick == null && (previous_ts == null || t.ts == previous_ts) && length(keys(t.tried)) == before) break;
 			}

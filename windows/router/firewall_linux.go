@@ -174,19 +174,24 @@ func (f *ownedFirewall) publish(ctx context.Context) error {
 		return nil
 	}
 	services := make(map[netip.Addr]int)
+	islands := make(map[netip.Addr]int)
 	discord := make(map[netip.Addr]int)
 	for _, l := range rows {
 		seconds := max(1, int(l.Until.Sub(now).Seconds()))
+		if l.Service == "islands" {
+			islands[l.IP] = max(islands[l.IP], seconds)
+			continue
+		}
 		services[l.IP] = max(services[l.IP], seconds)
 		if l.Service == "discord" {
 			discord[l.IP] = max(discord[l.IP], seconds)
 		}
 	}
-	script := "flush set inet fnport_connections services4\nflush set inet fnport_connections discord4\n"
+	script := "flush set inet fnport_connections islands4\nflush set inet fnport_connections services4\nflush set inet fnport_connections discord4\n"
 	for _, set := range []struct {
 		name string
 		rows map[netip.Addr]int
-	}{{"services4", services}, {"discord4", discord}} {
+	}{{"services4", services}, {"discord4", discord}, {"islands4", islands}} {
 		var values []string
 		for ip, ttl := range set.rows {
 			values = append(values, fmt.Sprintf("%s timeout %ds", ip, ttl))

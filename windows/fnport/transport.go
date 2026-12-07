@@ -78,7 +78,7 @@ func connectionConfig(s connectionSettings, iface string, port int, user, passwo
 	return compileConnection(s, iface, port, user, password, nil)
 }
 
-func compileConnection(s connectionSettings, iface string, port int, user, password string, bootstrap *nodeDNS) ([]byte, bool, error) {
+func compileConnection(s connectionSettings, iface string, port int, user, password string, bootstrap *vpn.NodeDNS) ([]byte, bool, error) {
 	fail := func(msg string) ([]byte, bool, error) { return nil, false, errors.New(msg) }
 	if strings.TrimSpace(iface) == "" {
 		return fail("connection requires a physical interface")
@@ -180,7 +180,7 @@ func compileConnection(s connectionSettings, iface string, port int, user, passw
 		var server map[string]any
 		if bootstrap != nil {
 			var err error
-			server, err = bootstrap.open(nodes)
+			server, err = setupNodeDNS(bootstrap, nodes)
 			if err != nil {
 				return nil, false, err
 			}
@@ -336,10 +336,10 @@ func startConnection(ctx context.Context, s connectionSettings, iface string) (*
 // check and run: github.com/SagerNet/sing-box/blob/v1.14.4/cmd/sing-box/cmd_run.go.
 // No config files, temporary directories or diagnostic logs are created.
 func startConnectionCommand(ctx context.Context, s connectionSettings, iface string, command connectionCommand) (*connectionTransport, error) {
-	return runConnectionCore(ctx, s, iface, command, &nodeDNS{})
+	return runConnectionCore(ctx, s, iface, command, &vpn.NodeDNS{})
 }
 
-func runConnectionCore(ctx context.Context, s connectionSettings, iface string, command connectionCommand, bootstrap *nodeDNS) (*connectionTransport, error) {
+func runConnectionCore(ctx context.Context, s connectionSettings, iface string, command connectionCommand, bootstrap *vpn.NodeDNS) (*connectionTransport, error) {
 	if !s.Enabled {
 		return nil, errors.New("connection is disabled")
 	}
@@ -362,11 +362,7 @@ func runConnectionCore(ctx context.Context, s connectionSettings, iface string, 
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
-	defer func() {
-		if bootstrap.socket != nil && bootstrap.done == nil {
-			bootstrap.socket.Close()
-		}
-	}()
+	defer bootstrap.CloseUnused()
 	config, udp, err := compileConnection(s, iface, port, user, password, bootstrap)
 	if err != nil {
 		return nil, err
@@ -404,10 +400,7 @@ func runConnectionCore(ctx context.Context, s connectionSettings, iface string, 
 		stop()
 		return nil, errors.New("cannot start bundled sing-box.exe")
 	}
-	if bootstrap.socket != nil {
-		bootstrap.done = make(chan struct{})
-		go bootstrap.serve(life)
-	}
+	bootstrap.Start(life)
 	c := &connectionTransport{address: net.JoinHostPort("127.0.0.1", fmt.Sprint(port)), user: user, password: password, udpSupported: udp,
 		ctx: life, cancel: stop, done: make(chan struct{}), conns: map[*connectionTracked]struct{}{}}
 	go func() {
@@ -421,9 +414,7 @@ func runConnectionCore(ctx context.Context, s connectionSettings, iface string, 
 			logf("Подключения: sing-box неожиданно завершился; код %d (0x%08X), работал %s, диагностика %s. Дополнительное подключение недоступно.", code, uint32(code), time.Since(started).Round(time.Millisecond), diagnostic.category())
 		}
 		stop()
-		if bootstrap.done != nil {
-			<-bootstrap.done
-		}
+		bootstrap.Wait()
 		close(c.done)
 		c.close()
 	}()

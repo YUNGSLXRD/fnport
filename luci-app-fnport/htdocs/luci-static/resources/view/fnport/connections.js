@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require fnport.ui as fp';
 'require form';
 'require fs';
 'require uci';
@@ -21,87 +22,14 @@ function callCtl(action) {
 	});
 }
 
-var ERRORS = {
-	insufficient_storage: _('At least 140 MB of free storage is required. Use external storage or extroot.'),
-	unsupported_architecture: _('This router architecture is not supported.'),
-	deps_install_failed: _('Could not install required OpenWrt network packages (kmod-tun, kmod-nft-tproxy, ip-full, ca-bundle).'),
-	release_unreachable: _('Could not download release files from GitHub.'),
-	core_download_failed: _('Could not download sing-box.'),
-	helper_download_failed: _('Could not download connection components.'),
-	helper_checksum_failed: _('The downloaded helper failed checksum verification.'),
-	core_checksum_failed: _('The downloaded core failed checksum verification.'),
-	warp_registration_failed: _('WARP registration failed. You can import a ready .conf file.'),
-	warp_key_missing: _('Get a WARP key or import a .conf file first.'),
-	warp_key_invalid: _('The saved WARP key could not be read.'),
-	warp_no_usable_endpoint: _('No WARP endpoint passed the exit and download check.'),
-	selected_connection_unreachable: _('The selected connection does not respond.'),
-	tunnel_healthcheck_failed: _('The tunnel stopped responding and was restarted.'),
-	subscription_fetch_failed: _('Could not load the subscription. Check the https:// link and connection.'),
-	invalid_subscription_url: _('Enter a subscription link starting with https:// or http://.'),
-	subscription_missing: _('Load the subscription servers first.'),
-	core_exited: _('The connection core stopped.'),
-	invalid_native_profile: _('Check the WireGuard / AmneziaWG configuration.'),
-	invalid_profile: _('Check the connection link or configuration.'),
-	core_profile_rejected: _('The core rejected this connection profile.'),
-	select_devices: _('Select at least one device.'),
-	select_services: _('Select at least one service.'),
-	routing_priority_in_use: _('Another service uses the required routing priority.'),
-	routing_table_in_use: _('Another service uses the required routing table.'),
-	firewall_table_in_use: _('A connection instance is already using the firewall table.')
-};
-
-function errorText(code) {
-	return ERRORS[code] || _('Connection error: %s').format(code || _('unknown'));
-}
-
-function flagEmoji(country) {
-	if (!/^[A-Z]{2}$/.test(country || ''))
-		return '';
-	return String.fromCodePoint(127397 + country.charCodeAt(0), 127397 + country.charCodeAt(1)) + ' ';
-}
-
 function renderStatusBox(st) {
-	var stateLabels = {
-		connected: [ _('Connected'), 'green' ],
-		starting: [ _('Starting'), '#c60' ],
-		selecting_exit: [ _('Choosing a WARP exit'), '#c60' ],
-		failed: [ _('Connection failed'), 'red' ],
-		stopped: [ _('Stopped'), '' ]
-	};
-	var pair = stateLabels[st.state] || stateLabels.stopped;
-	var stateSpan = pair[1]
-		? E('strong', { 'style': 'color:' + pair[1] }, [ pair[0] ])
-		: E('strong', {}, [ pair[0] ]);
+	var nodes = [ fp.connectionFacts(st) ];
 
-	var rows = [
-		[ _('Status'), stateSpan ]
-	];
-
-	if (st.node_name)
-		rows.push([ _('Server'), st.node_name ]);
-
-	if (st.colo || st.address) {
-		var exitParts = [];
-		if (st.colo)
-			exitParts.push(flagEmoji(st.country) + st.colo);
-		if (st.address)
-			exitParts.push(st.address);
-		if (st.rtt_ms > 0)
-			exitParts.push(st.rtt_ms + ' ms');
-		rows.push([ _('Exit'), exitParts.join(' · ') ]);
-	}
-
-	var nodes = [
-		E('table', { 'class': 'table' }, rows.map(function(r) {
-			return E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td left', 'width': '30%' }, [ r[0] ]),
-				E('td', { 'class': 'td left' }, [ r[1] ])
-			]);
-		}))
-	];
+	if (st.update_components)
+		nodes.push(E('div', { 'class': 'alert-message warning' }, [ _('Update the connection components to use the new settings.') ]));
 
 	if (st.error)
-		nodes.push(E('div', { 'class': 'alert-message warning' }, [ E('p', {}, [ errorText(st.error) ]) ]));
+		nodes.push(E('div', { 'class': 'alert-message warning' }, [ E('p', {}, [ fp.errorText(st.error) ]) ]));
 
 	var a = st.action;
 	if (a && a.state === 'running') {
@@ -111,7 +39,7 @@ function renderStatusBox(st) {
 		nodes.push(E('div', { 'class': 'alert-message notice' }, [ E('p', {}, [ runText ]) ]));
 	}
 	else if (a && a.state === 'failed') {
-		nodes.push(E('div', { 'class': 'alert-message warning' }, [ E('p', {}, [ errorText(a.error) ]) ]));
+		nodes.push(E('div', { 'class': 'alert-message warning' }, [ E('p', {}, [ fp.errorText(a.error) ]) ]));
 	}
 	else if (a && a.state === 'done') {
 		var doneText = a.action === 'install'
@@ -128,14 +56,14 @@ return view.extend({
 		return Promise.all([
 			uci.load('fnport_connections'),
 			network.getHostHints(),
-			L.resolveDefault(callCtl('status'), { state: 'stopped' })
+			L.resolveDefault(callCtl('status'), {})
 		]);
 	},
 
 	runAction: function(kind) {
 		return callCtl(kind).then(function(result) {
 			if (result.error)
-				ui.addNotification(null, E('p', {}, [ errorText(result.error) ]), 'warning');
+				ui.addNotification(null, E('p', {}, [ fp.errorText(result.error) ]), 'warning');
 		});
 	},
 
@@ -145,10 +73,10 @@ return view.extend({
 		var state = data[2];
 		var m, s, o;
 
-		var statusBox = E('div', { 'class': 'cbi-section' }, renderStatusBox(state));
+		var statusBox = E('section', { 'class': 'fp-panel' }, renderStatusBox(state));
+		var lastStatus;
 
-		m = new form.Map('fnport_connections', _('Connections'),
-			_('Route Epic services and Discord through WARP or your VPN on selected devices. Fortnite game UDP stays direct through fnport.'));
+		m = new form.Map('fnport_connections', null);
 
 		s = m.section(form.NamedSection, 'main', 'connections');
 		s.tab('general', _('General'));
@@ -249,7 +177,7 @@ return view.extend({
 		nodeOpt.placeholder = _('Automatic (first available)');
 		if (state.subscription && Array.isArray(state.subscription.nodes)) {
 			state.subscription.nodes.forEach(function(n) {
-				nodeOpt.value(n.id, flagEmoji(n.country) + n.name + ' (' + n.badge + ')');
+				nodeOpt.value(n.id, fp.flagEmoji(n.country) + n.name + ' (' + n.badge + ')');
 			});
 			if (!uci.get('fnport_connections', 'main', 'node') && state.subscription.selected)
 				nodeOpt.default = state.subscription.selected;
@@ -267,6 +195,11 @@ return view.extend({
 		o.rmempty = false;
 		o.default = '1';
 
+		o = s.taboption('general', form.Flag, 'epic_islands', _('Creative maps'),
+			_('Island downloads and matchmaking in all modes. Works with Epic services turned off.'));
+		o.rmempty = false;
+		o.default = '0';
+
 		o = s.taboption('general', form.Flag, 'discord', _('Discord'), _('Messaging and voice. All supported protocols carry UDP for voice.'));
 		o.rmempty = false;
 
@@ -279,7 +212,7 @@ return view.extend({
 		});
 
 		var compBtn = s.taboption('general', form.Button, '_components', _('Components'),
-			_('Downloads a separate sing-box core and the fnport helper. At least 140 MB of free storage is required.'));
+			_('Installs or updates the components for WARP and VPN.'));
 		compBtn.inputtitle = state.installed ? _('Update components') : _('Install components');
 		compBtn.onclick = function() {
 			return self.runAction('install');
@@ -322,7 +255,11 @@ return view.extend({
 			pollBusy = true;
 			return callCtl('status').then(function(st) {
 				pollBusy = false;
-				dom.content(statusBox, renderStatusBox(st));
+				var statusKey = JSON.stringify([ st.state, st.error, st.installed, st.update_components, st.system_core, st.protocol, st.node_name, st.colo, st.country, st.address, st.rtt_ms, st.action ]);
+				if (lastStatus !== statusKey) {
+					dom.content(statusBox, renderStatusBox(st));
+					lastStatus = statusKey;
+				}
 
 				var keyInput = document.querySelector('[data-name="_key"] button, #cbi-fnport_connections-main-_key input, #cbi-fnport_connections-main-_key button');
 				if (keyInput)
@@ -341,7 +278,7 @@ return view.extend({
 						st.subscription.nodes.forEach(function(n) {
 							var opt = document.createElement('option');
 							opt.value = n.id;
-							opt.textContent = flagEmoji(n.country) + n.name + ' (' + n.badge + ')';
+							opt.textContent = fp.flagEmoji(n.country) + n.name + ' (' + n.badge + ')';
 							if (n.id === st.subscription.selected)
 								opt.selected = true;
 							selectEl.appendChild(opt);
@@ -354,7 +291,11 @@ return view.extend({
 		}, 3);
 
 		return m.render().then(function(renderedForm) {
-			return E('div', {}, [ statusBox, renderedForm ]);
+			return fp.page([
+				E('h2', {}, [ _('fnport connections') ]),
+				E('p', { 'class': 'cbi-map-descr' }, [ _('Route Epic services and Discord through WARP or your VPN on selected devices. Fortnite game UDP stays direct through fnport.') ]),
+				statusBox, renderedForm
+			]);
 		});
 	}
 });

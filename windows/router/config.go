@@ -20,6 +20,7 @@ const (
 	proxyTable  = 49071
 	tunnelTable = 49072
 	proxyPort   = 10897
+	islandPort  = 10899
 	socksPort   = 10898
 	dnsPort     = 10553
 	tunnelName  = "fnpwarp0"
@@ -34,10 +35,12 @@ type routerConfig struct {
 	Node        string            `json:"node,omitempty"`
 	Devices     []string          `json:"devices"`
 	Epic        bool              `json:"epic"`
+	EpicIslands bool              `json:"epic_islands"`
 	Discord     bool              `json:"discord"`
 	Domains     []string          `json:"domains,omitempty"`
 	DNSMode     string            `json:"dns_mode"`
 	DNSProvider string            `json:"dns_provider"`
+	LocalDNS    string            `json:"local_dns,omitempty"`
 	WAN         string            `json:"wan"`
 	LAN         []string          `json:"lan"`
 	Native      nativeAWGSettings `json:"native,omitempty"`
@@ -164,7 +167,7 @@ func (c *routerConfig) validate() error {
 		}
 		c.Devices[i] = p.Masked().String()
 	}
-	if !c.Epic && !c.Discord && len(c.Domains) == 0 {
+	if !c.Epic && !c.EpicIslands && !c.Discord && len(c.Domains) == 0 {
 		return errors.New("select_services")
 	}
 	if c.FakeTTL < 1 || c.FakeTTL > 16 {
@@ -175,6 +178,12 @@ func (c *routerConfig) validate() error {
 	}
 	if _, ok := dnsProviders[c.DNSProvider]; !ok {
 		return errors.New("invalid_dns_provider")
+	}
+	if c.LocalDNS != "" {
+		ip, err := netip.ParseAddr(c.LocalDNS)
+		if err != nil || !ip.Is4() || !(ip.IsPrivate() || ip.IsLoopback()) {
+			return errors.New("invalid_local_dns")
+		}
 	}
 	if len(c.Profile) > 1<<20 {
 		return errors.New("profile_too_large")
@@ -187,7 +196,7 @@ func (c *routerConfig) validate() error {
 	return nil
 }
 
-func (c routerConfig) coreConfig() ([]byte, error) {
+func (c routerConfig) coreConfig(bootstrap *vpn.NodeDNS) ([]byte, error) {
 	var node map[string]any
 	if c.Protocol == "warp" || c.Protocol == "amneziawg" || c.Protocol == "wireguard" {
 		node = map[string]any{
@@ -214,19 +223,22 @@ func (c routerConfig) coreConfig() ([]byte, error) {
 		node["routing_mark"] = bypassMark
 	}
 	node["tag"] = "selected"
+	var resolver map[string]any
+	if bootstrap != nil {
+		var err error
+		resolver, err = bootstrap.Open(map[string]map[string]any{"selected": node})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if resolver == nil {
+		p := vpn.DNSProviders["cloudflare"]
+		resolver = map[string]any{"type": "https", "tag": "bootstrap", "server": p.IP, "path": p.Path,
+			"bind_interface": c.WAN, "routing_mark": bypassMark, "tls": map[string]any{"enabled": true, "server_name": p.Host}}
+	}
 	root := map[string]any{
 		"log": map[string]any{"disabled": true},
-		"dns": map[string]any{
-			"servers": []any{
-				map[string]any{
-					"type":           "udp",
-					"tag":            "bootstrap",
-					"server":         "77.88.8.8",
-					"bind_interface": c.WAN,
-					"routing_mark":   bypassMark,
-				},
-			},
-		},
+		"dns": map[string]any{"servers": []any{resolver}},
 		"inbounds": []any{
 			map[string]any{
 				"type":        "tproxy",
@@ -250,6 +262,22 @@ func (c routerConfig) coreConfig() ([]byte, error) {
 			"final": "selected",
 		},
 		"outbounds": []any{node},
+	}
+	// Broad Epic routing already covers these hosts. For islands alone, DNS
+	// provides candidates, and only matching TLS names may use the tunnel.
+	if c.EpicIslands && !c.Epic {
+		root["inbounds"] = append(root["inbounds"].([]any), map[string]any{
+			"type": "tproxy", "tag": "islands", "network": "tcp",
+			"listen": "0.0.0.0", "listen_port": islandPort,
+		})
+		root["outbounds"] = append(root["outbounds"].([]any), map[string]any{
+			"type": "direct", "tag": "wan", "bind_interface": c.WAN, "routing_mark": bypassMark,
+		})
+		root["route"].(map[string]any)["rules"] = []any{
+			map[string]any{"inbound": "islands", "action": "sniff", "sniffer": []string{"tls"}, "timeout": "2s"},
+			map[string]any{"inbound": "islands", "protocol": "tls", "domain": vpn.IslandHosts, "domain_regex": vpn.MatchmakingPattern, "action": "route", "outbound": "selected"},
+			map[string]any{"inbound": "islands", "action": "route", "outbound": "wan"},
+		}
 	}
 	return json.MarshalIndent(root, "", "  ")
 }

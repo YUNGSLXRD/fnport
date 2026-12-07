@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -24,7 +25,7 @@ func TestVPNNodeEncryptedResolverOrder(t *testing.T) {
 	defer cancel()
 	var mu sync.Mutex
 	var calls []string
-	ips := resolveVPNNode(ctx, "node.example", func(ctx context.Context, addr string) (net.Conn, error) {
+	ips := vpn.ResolveVPNNode(ctx, "node.example", func(ctx context.Context, addr string) (net.Conn, error) {
 		mu.Lock()
 		calls = append(calls, addr)
 		mu.Unlock()
@@ -42,22 +43,23 @@ func TestVPNNodeEncryptedResolverOrder(t *testing.T) {
 
 func TestVPNNodeDNSIsScopedAndStops(t *testing.T) {
 	var calls atomic.Int32
-	b := nodeDNS{lookup: func(_ context.Context, name string) []netip.Addr {
+	b := vpn.NodeDNS{Lookup: func(_ context.Context, name string) []netip.Addr {
 		calls.Add(1)
 		if name != "node.example" {
 			t.Error("unexpected upstream request")
 		}
 		return []netip.Addr{netip.MustParseAddr("192.0.2.73")}
 	}}
-	cfg, err := b.open(map[string]map[string]any{"out": {"server": "NODE.example"}})
+	cfg, err := b.Open(map[string]map[string]any{"out": {"server": "NODE.example"}})
 	if err != nil || cfg["inet4_bind_address"] != "127.0.0.1" || cfg["server"] != "127.0.0.1" {
 		t.Fatal("wrong listener", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	b.done = make(chan struct{})
-	go b.serve(ctx)
-	c, err := net.DialUDP("udp4", nil, b.socket.LocalAddr().(*net.UDPAddr))
+	b.Start(ctx)
+	done := make(chan struct{})
+	go func() { b.Wait(); close(done) }()
+	c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cfg["server_port"].(int)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +86,7 @@ func TestVPNNodeDNSIsScopedAndStops(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-b.done:
+	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("DNS listener survived shutdown")
 	}
@@ -95,14 +97,14 @@ func TestVPNNodeDNSLeavesCustomAndIPAlone(t *testing.T) {
 		`{"type":"socks","server":"192.0.2.1","server_port":1080}`,
 		`{"outbounds":[{"type":"socks","server":"node.example","server_port":1080,"tag":"chosen"}],"dns":{"servers":[{"type":"tls","tag":"mine","server":"192.0.2.1"}]}}`,
 	} {
-		var b nodeDNS
+		var b vpn.NodeDNS
 		s := transportSettings(raw)
 		if strings.Contains(raw, "chosen") {
 			s.Final = "chosen"
 		}
 		cfg, _, err := compileConnection(s, "Ethernet", 10000, "a", "b", &b)
-		if b.socket != nil {
-			b.socket.Close()
+		b.CloseUnused()
+		if strings.Contains(string(cfg), `"inet4_bind_address":"127.0.0.1"`) {
 			t.Fatal("unwanted DNS listener")
 		}
 		if err != nil {
@@ -150,7 +152,7 @@ func TestVPNCoreRealFailureStages(t *testing.T) {
 			raw, _ := json.Marshal(map[string]any{"type": "vless", "server": server, "server_port": addr.Port, "uuid": "00000000-0000-4000-8000-000000000001", "tls": map[string]any{"enabled": true, "server_name": "private.example"}})
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			b := &nodeDNS{lookup: func(context.Context, string) []netip.Addr { return nil }}
+			b := &vpn.NodeDNS{Lookup: func(context.Context, string) []netip.Addr { return nil }}
 			s := connectionSettings{Enabled: true, Protocol: "vless", Config: raw}
 			start := len(logLines())
 			tr, err := runConnectionCore(ctx, s, "lo0", func(ctx context.Context, args ...string) *exec.Cmd { return exec.CommandContext(ctx, core, args...) }, b)

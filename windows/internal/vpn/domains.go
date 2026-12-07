@@ -7,6 +7,33 @@ import (
 	"strings"
 )
 
+// Use the same exact names for the Windows relay, router DNS and TLS rules.
+// Do not select every Epic gateway or every tenant of a shared CDN address.
+const (
+	IslandCDN          = "cooked-content-live-cdn.epicgames.com"
+	IslandContent      = "content-service.bfda.live.use1a.on.epicgames.com"
+	IslandLinks        = "links-public-service-live.ol.epicgames.com"
+	IslandDiscovery    = "fn-service-discovery-live-public.ogs.live.on.epicgames.com"
+	MatchmakingPattern = `^fortnite-matchmaking-public-service-live-[a-z0-9]+(?:-[a-z0-9]+)*\.ol\.epicgames\.com$`
+)
+
+var matchmakingHost = regexp.MustCompile(MatchmakingPattern)
+var IslandHosts = [...]string{IslandCDN, IslandContent, IslandLinks, IslandDiscovery}
+
+func IslandWarmup() []string {
+	return append([]string{"fortnite-matchmaking-public-service-live-eu.ol.epicgames.com"}, IslandHosts[:]...)
+}
+
+func MatchIsland(name string) bool {
+	host := strings.ToLower(strings.TrimSuffix(name, "."))
+	for _, candidate := range IslandHosts {
+		if host == candidate {
+			return true
+		}
+	}
+	return matchmakingHost.MatchString(host)
+}
+
 // EpicDomains covers Epic Games Launcher login, store, updates, CDN, party, chat,
 // matchmaking, Easy Anti-Cheat, and hCaptcha. Game UDP servers and QoS latency
 // beacons (ping-*.ds.on.epicgames.com) are excluded and always stay direct.

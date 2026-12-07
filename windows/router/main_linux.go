@@ -39,6 +39,9 @@ func runCommand(ctx context.Context, args []string) error {
 		return errors.New("root_required")
 	}
 	switch {
+	case len(args) == 2 && args[0] == "check-core":
+		return checkSystemCore(ctx, args[1])
+
 	case len(args) == 2 && args[0] == "register-warp":
 		registration, cancel := context.WithTimeout(ctx, 90*time.Second)
 		defer cancel()

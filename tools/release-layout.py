@@ -49,34 +49,36 @@ def verify_remote(tag, paths):
 
 
 def prepare(version):
-    # Packaging revisions reuse the byte-identical cores already built and attested
-    # for this version. Never rebuild or replace the application here.
+    # A router revision may change the Go helper. Reuse only the published
+    # Windows application and the unchanged, pinned sing-box distribution.
     cache = ROOT / 'dist-previous'
     cache.mkdir(exist_ok=True)
-    try:
-        old = release(version)
-        source = version if any(a['name'].startswith('fnport-connections-linux-') for a in old['assets']) else f'components-{version}'
-    except subprocess.CalledProcessError:
-        source = f'components-{version}'
-    gh('release', 'download', source, '--repo', REPO, '--dir', str(cache), '--clobber',
-       '--pattern', 'fnport-connections-linux-*.tar.gz',
+    tag = f'components-{version}'
+    archive = f'fnport-windows-{version}.zip'
+    gh('release', 'download', version, '--repo', REPO, '--dir', str(cache),
+       '--clobber', '--pattern', archive)
+    gh('release', 'download', tag, '--repo', REPO, '--dir', str(cache), '--clobber',
        '--pattern', 'fnport-sing-box-linux-*.tar.gz',
        '--pattern', 'fnport-router-core-source-*.tar.gz', '--pattern', 'SHA256SUMS.txt')
     expected = {}
     for line in (cache / 'SHA256SUMS.txt').read_text().splitlines():
         digest, name = line.split(maxsplit=1)
         expected[name.removeprefix('*')] = digest
-    archives = sorted(cache.glob('*.tar.gz'))
-    if len(archives) != 15:
-        raise RuntimeError('Expected seven helpers, seven cores and one source archive')
-    for path in archives:
+    cores = sorted(cache.glob('fnport-sing-box-linux-*.tar.gz'))
+    sources = sorted(cache.glob('fnport-router-core-source-*.tar.gz'))
+    if len(cores) != 7 or len(sources) != 1 or len(list(DIST.glob('fnport-connections-linux-*.tar.gz'))) != 7:
+        raise RuntimeError('Expected seven new helpers, seven pinned cores and one source archive')
+    verify_remote(version, [cache / archive])
+    verify_remote(tag, [*cores, *sources, cache / 'SHA256SUMS.txt'])
+    for path in [cache / archive, *cores, *sources]:
         if sha256(path) != expected.get(path.name):
             raise RuntimeError(f'Previous release checksum mismatch: {path.name}')
-    DIST.mkdir(exist_ok=True)
-    for path in archives:
+    # Do not combine the new helper with an older, incompatible core.
+    if not (DIST / sources[0].name).is_file() or sha256(DIST / sources[0].name) != expected[sources[0].name]:
+        raise RuntimeError('Core source changed: publish a new release instead')
+    for path in [cache / archive, *cores, *sources]:
         path.replace(DIST / path.name)
-    print('Verified and reused 15 router component archives')
-
+    print('Verified and reused Windows ZIP, seven router cores and source archive')
 
 
 def public_packages(version):
@@ -116,7 +118,7 @@ def verify_checksums(paths):
             raise RuntimeError(f'Local checksum mismatch: {path.name}')
 
 
-def publish(version):
+def publish(version, revision=False):
     archive = DIST / f'fnport-windows-{version}.zip'
     with zipfile.ZipFile(archive) as zipped:
         names = zipped.namelist()
@@ -137,6 +139,29 @@ def publish(version):
     if sorted(public_names)[0] != archive.name:
         raise RuntimeError('Windows ZIP would not appear first in the download list')
     tag = f'components-{version}'
+    if revision:
+        # Never change the tag, application, or pinned core assets in this path.
+        changed = [p for p in components if p.name.endswith(('.ipk', '.apk')) or
+                   p.name.startswith('fnport-connections-linux-') or p.name == 'SHA256SUMS.txt']
+        if len(changed) != 14:
+            raise RuntimeError('Incomplete OpenWrt revision')
+        verify_remote(version, [archive])
+        verify_remote(tag, [p for p in components if p not in changed])
+        gh('release', 'upload', tag, '--repo', REPO, '--clobber', *(str(p) for p in changed))
+        verify_remote(tag, components)
+        gh('release', 'upload', version, '--repo', REPO, '--clobber', *(str(p) for p in public[1:]))
+        verify_remote(version, public)
+        # Each package manager must see exactly one package per name.
+        for target, paths in [(version, public), (tag, components)]:
+            keep = {p.name for p in paths}
+            for asset in release(target)['assets']:
+                name = asset['name']
+                if name not in keep and re.fullmatch(r'(?:openwrt-)?(?:fnport|luci-app-fnport|luci-i18n-fnport-ru)[-_][0-9][\w.~+-]*\.(?:apk|ipk)', name):
+                    gh('release', 'delete-asset', target, name, '--repo', REPO, '--yes')
+        notes = ROOT / 'docs' / f'release-{version.removeprefix("v")}.md'
+        gh('release', 'edit', version, '--repo', REPO, '--notes-file', str(notes))
+        print(f'Updated only OpenWrt packages and helpers for {version}')
+        return
     try:
         release(tag)
     except subprocess.CalledProcessError:
@@ -168,8 +193,9 @@ def publish(version):
 
 if __name__ == '__main__':
     if len(sys.argv) != 3 or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', sys.argv[2]):
-        raise SystemExit('usage: release-layout.py prepare|public-packages|publish vMAJOR.MINOR.PATCH')
-    actions = {'prepare': prepare, 'public-packages': public_packages, 'publish': publish}
+        raise SystemExit('usage: release-layout.py prepare|public-packages|publish|publish-revision vMAJOR.MINOR.PATCH')
+    actions = {'prepare': prepare, 'public-packages': public_packages, 'publish': publish,
+               'publish-revision': lambda version: publish(version, revision=True)}
     if sys.argv[1] not in actions:
         raise SystemExit('unknown action')
     actions[sys.argv[1]](sys.argv[2])

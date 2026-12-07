@@ -9,6 +9,12 @@
 				"/usr/libexec/fnport-check status": [
 					"exec"
 				],
+				"/usr/bin/ucode /usr/share/fnport/fnport-flows.uc": [
+					"exec"
+				],
+				"/usr/libexec/fnport-connectionsctl overview": [
+					"exec"
+				],
 				"/var/run/fnport-stats.json": [
 					"read"
 				],

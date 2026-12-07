@@ -56,7 +56,10 @@ func newDNSBroker(c routerConfig, epic, discord []string, cache *serviceAddresse
 }
 
 func (b *dnsBroker) service(host string) string {
-	if b.cfg.Epic && !vpn.IsEpicBeacon(host) && domainMatch(host, b.epic) {
+	if vpn.IsEpicBeacon(host) {
+		return ""
+	}
+	if b.cfg.Epic && domainMatch(host, b.epic) {
 		return "epic"
 	}
 	if b.cfg.Discord && domainMatch(host, b.discord) {
@@ -64,6 +67,9 @@ func (b *dnsBroker) service(host string) string {
 	}
 	if domainMatch(host, b.extra) {
 		return "extra"
+	}
+	if b.cfg.EpicIslands && vpn.MatchIsland(host) {
+		return "islands"
 	}
 	return ""
 }
@@ -117,10 +123,14 @@ func dialCore(ctx context.Context, addr string) (net.Conn, error) {
 	return d.(proxy.ContextDialer).DialContext(ctx, "tcp", addr)
 }
 
-func forwardLocalDNS(ctx context.Context, wire []byte) ([]byte, error) {
+func forwardLocalDNS(ctx context.Context, wire []byte, host string) ([]byte, error) {
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(host, "53")
 	d := net.Dialer{Timeout: 5 * time.Second}
 	if len(wire) <= 1232 {
-		uc, err := d.DialContext(ctx, "udp4", "127.0.0.1:53")
+		uc, err := d.DialContext(ctx, "udp4", addr)
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { _ = uc.Close() })
 			if deadline, ok := ctx.Deadline(); ok {
@@ -145,7 +155,7 @@ func forwardLocalDNS(ctx context.Context, wire []byte) ([]byte, error) {
 			}
 		}
 	}
-	tc, err := d.DialContext(ctx, "tcp4", "127.0.0.1:53")
+	tc, err := d.DialContext(ctx, "tcp4", addr)
 	if err != nil {
 		return nil, errors.New("router_dns_unavailable")
 	}
@@ -163,7 +173,7 @@ func forwardLocalDNS(ctx context.Context, wire []byte) ([]byte, error) {
 
 func (b *dnsBroker) upstream(ctx context.Context, wire []byte, selected bool) ([]byte, error) {
 	if !selected {
-		return forwardLocalDNS(ctx, wire)
+		return forwardLocalDNS(ctx, wire, b.cfg.LocalDNS)
 	}
 	return b.doh.Exchange(ctx, wire)
 }
@@ -177,6 +187,11 @@ func (b *dnsBroker) preResolveServices(ctx context.Context) {
 		domains []string
 	}
 	var targets []target
+	if b.cfg.EpicIslands {
+		for _, host := range vpn.IslandWarmup() {
+			targets = append(targets, target{b.service(host), []string{host}})
+		}
+	}
 	if b.cfg.Discord {
 		targets = append(targets, target{"discord", vpn.DiscordPreResolveDomains})
 	}
@@ -189,6 +204,9 @@ func (b *dnsBroker) preResolveServices(ctx context.Context) {
 		for _, dom := range t.domains {
 			if ctx.Err() != nil {
 				return
+			}
+			if vpn.IsEpicBeacon(dom) {
+				continue
 			}
 			ips := b.doh.LookupA(ctx, dom)
 			if len(b.cache.AddStatic(t.service, ips, 10*time.Minute)) > 0 {

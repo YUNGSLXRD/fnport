@@ -226,7 +226,7 @@ func TestFortniteIslandMode(t *testing.T) {
 	}
 	cv.epic.Value = true
 	both, _, err := cv.draft()
-	if err != nil || !both.Epic || both.EpicAlways || !both.preferIslandTunnel(islandServices[0].host) || both.preferIslandTunnel("accounts.epicgames.com") {
+	if err != nil || !both.Epic || both.EpicAlways || !both.preferIslandTunnel(vpn.IslandCDN) || both.preferIslandTunnel("accounts.epicgames.com") {
 		t.Fatal("island preference coupled to automatic routing for other services")
 	}
 	cv.epicRouting.Value = "always"

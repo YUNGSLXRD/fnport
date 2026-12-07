@@ -33,6 +33,7 @@ func firewallRules(c routerConfig, voice []string) (string, error) {
  set lan { type ifname; elements = { %s }; }
  set clients4 { type ipv4_addr; flags interval,timeout; auto-merge; timeout 6s; }
  set clients_mac { type ether_addr; flags timeout; timeout 6s; }
+ set islands4 { type ipv4_addr; flags timeout; }
  set services4 { type ipv4_addr; flags timeout; }
  set discord4 { type ipv4_addr; flags timeout; }
  set voice4 { type ipv4_addr; flags interval; auto-merge; }
@@ -41,12 +42,19 @@ func firewallRules(c routerConfig, voice []string) (string, error) {
   udp dport { 9000-9999, 15000-15999 } return
   meta l4proto tcp ip daddr @services4 meta mark set %d tproxy ip to 127.0.0.1:%d accept
 `, strings.Join(lan, ", "), proxyMark, proxyPort)
+	if c.EpicIslands && !c.Epic {
+		fmt.Fprintf(&b, "  tcp dport 443 ip daddr @islands4 meta mark set %d tproxy ip to 127.0.0.1:%d accept\n", proxyMark, islandPort)
+	}
 	if c.Epic {
 		fmt.Fprintf(&b, "  udp dport 443 ip daddr @services4 meta mark set %d tproxy ip to 127.0.0.1:%d accept\n", proxyMark, proxyPort)
 	}
 	if c.Discord {
 		fmt.Fprintf(&b, "  udp dport { 443, 50000-65535 } ip daddr @discord4 meta mark set %d tproxy ip to 127.0.0.1:%d accept\n", proxyMark, proxyPort)
 		fmt.Fprintf(&b, "  udp dport 50000-65535 ip daddr @voice4 meta mark set %d tproxy ip to 127.0.0.1:%d accept\n", proxyMark, proxyPort)
+	}
+	islandGuard := ""
+	if c.EpicIslands && !c.Epic {
+		islandGuard = fmt.Sprintf("  iifname != \"lo\" tcp dport %d drop\n", islandPort)
 	}
 	fmt.Fprintf(&b, ` }
  chain prerouting {
@@ -63,7 +71,7 @@ func firewallRules(c routerConfig, voice []string) (string, error) {
   type filter hook input priority filter - 5; policy accept;
   iifname != @lan meta l4proto { tcp, udp } th dport 10553 drop
   iifname != "lo" meta l4proto { tcp, udp } th dport 10897 drop
- }
+%s }
  chain output_before {
   type route hook output priority mangle - 20; policy accept;
   meta mark { %d, %d } ct mark set meta mark
@@ -73,7 +81,7 @@ func firewallRules(c routerConfig, voice []string) (string, error) {
   ct mark { %d, %d } meta mark set ct mark
  }
 }
-`, dnsPort, dnsPort, bypassMark, tunnelMark, bypassMark, tunnelMark)
+`, dnsPort, dnsPort, islandGuard, bypassMark, tunnelMark, bypassMark, tunnelMark)
 	if len(nets) > 0 {
 		fmt.Fprintf(&b, "add element inet fnport_connections voice4 { %s }\n", strings.Join(nets, ", "))
 	}

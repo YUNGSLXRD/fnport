@@ -1,9 +1,28 @@
 // Pure policy shared by the checker and offline regression tests.
 
+import { echo_count, echo_last, echo_cutoff } from './fnport-echo.uc';
+
+const PASS_MIN = 26, FROZEN_MIN = 20;
+const LOSSY = 1000, SHORT_TAIL = 2000;
+
+function is_short_tail(r) {
+	return r >= SHORT_TAIL;
+};
+
+export function raw(r) {
+	return r % LOSSY;
+};
+
+function passed(r) {
+	return !is_short_tail(r) && raw(r) >= PASS_MIN;
+};
+
 export function verdict(r) {
-	if (r >= 1000)
+	if (is_short_tail(r))
+		return 'limited';
+	if (r >= LOSSY || passed(r))
 		return 'pass';
-	return r >= 26 ? 'pass' : (r >= 20 ? 'frozen' : (r > 0 ? 'limited' : 'silent'));
+	return r >= FROZEN_MIN ? 'frozen' : (r > 0 ? 'limited' : 'silent');
 };
 
 export function count(replies, what) {
@@ -14,20 +33,80 @@ export function count(replies, what) {
 	return n;
 };
 
-export function raw(r) {
-	return r >= 1000 ? r % 1000 : r;
+export function echo_round(masks) {
+	let cutoff = echo_cutoff(masks);
+	let replies = map(masks, (mask) => {
+		let got = echo_count(mask), last = echo_last(mask);
+		if (cutoff >= PASS_MIN && got >= PASS_MIN && last <= cutoff)
+			return got + SHORT_TAIL;
+		if (got >= FROZEN_MIN && got < PASS_MIN && last >= PASS_MIN)
+			return got + LOSSY;
+		return got;
+	});
+	return { replies, cutoff };
 };
 
 export function both_passed(replies) {
-	return length(replies ?? []) == 2 && raw(replies[0]) >= 26 && raw(replies[1]) >= 26;
+	return length(replies ?? []) == 2 && passed(replies[0]) && passed(replies[1]);
 };
 
 export function both_answered(replies) {
-	return length(replies ?? []) == 2 && raw(replies[0]) >= 20 && raw(replies[1]) >= 20;
+	return length(replies ?? []) == 2 && count(replies, 'limited') + count(replies, 'silent') == 0;
 };
 
 export function all_silent(replies) {
 	return length(replies ?? []) == 2 && count(replies, 'silent') == 2;
+};
+
+// Allow at most one slow repeat per round. Mixed baseline 12/25 or 0/25 needs one
+// too, but a fake/TTL probe keeps its previous repeat rule.
+export function retry_beacon(replies, baseline) {
+	if (length(replies) != 2)
+		return false;
+	if (is_short_tail(replies[0]) || is_short_tail(replies[1]))
+		return baseline;
+	let frozen = count(replies, 'frozen'), decisive = frozen + count(replies, 'pass');
+	return decisive == 0 || (baseline && decisive == 1 && frozen == 1);
+};
+
+function baseline_unclear(replies, fast) {
+	if (length(replies) != 2 || count(replies, 'limited') > 0)
+		return true;
+	let silent = count(replies, 'silent');
+	if (silent == 1)
+		return true;
+	if (silent == 2)
+		return count(fast, 'silent') < length(fast);
+	return count(fast, 'frozen') > 0 && count(replies, 'frozen') == 0;
+};
+
+// A freeze in one city is useful evidence. A clean path requires results
+// from every tested city before comparing the fake or recommending a TTL.
+export function beacon_baseline(controls) {
+	let best = -1, worst = -1, frozen = 0, unclear = false, silent = false;
+	for (let i = 0; i < length(controls); i++) {
+		let replies = controls[i].replies, fast = controls[i].fast_replies ?? [];
+		let freezes = both_answered(replies) ? count(replies, 'frozen') : 0;
+		if (freezes > frozen) {
+			frozen = freezes;
+			worst = i;
+		}
+		if (baseline_unclear(replies, fast) || length(filter(fast, is_short_tail)) > 0)
+			unclear = true;
+		if (all_silent(replies)) {
+			silent = true;
+			continue;
+		}
+		if (best < 0 || (!both_passed(controls[best].replies) && both_passed(replies)))
+			best = i;
+	}
+	if (frozen > 0)
+		return { verdict: 'freeze', index: worst };
+	if (best < 0 && !unclear)
+		return { verdict: 'no_reply', index: -1 };
+	if (unclear || silent)
+		return { verdict: 'unclear', index: -1 };
+	return { verdict: 'no_freeze', index: best };
 };
 
 export function compare_fake(control, with_fake) {
@@ -44,7 +123,7 @@ export function full_series(replies) {
 	if (length(replies ?? []) != 4)
 		return false;
 	for (let n in replies)
-		if (raw(n) < 26)
+		if (!passed(n))
 			return false;
 	return true;
 };

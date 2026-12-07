@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=fnport
 PKG_VERSION:=0.7.3
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=MIT
 
 include $(INCLUDE_DIR)/package.mk
@@ -37,6 +37,10 @@ define Package/fnport/install
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/usr/share/fnport $(1)/usr/libexec $(1)/lib/upgrade/keep.d $(1)/etc/uci-defaults
 	$(INSTALL_CONF) ./files/fnport.config $(1)/etc/config/fnport
 	$(INSTALL_BIN) ./files/fnport.init $(1)/etc/init.d/fnport
+	$(INSTALL_DATA) ./files/fnport-echo.uc $(1)/usr/share/fnport/fnport-echo.uc
+	$(LN) ../share/fnport/fnport-echo.uc $(1)/usr/libexec/fnport-echo.uc
+	$(INSTALL_DATA) ./files/fnport-flows.uc $(1)/usr/share/fnport/fnport-flows.uc
+	$(INSTALL_DATA) ./files/fnport-game-config.uc $(1)/usr/share/fnport/fnport-game-config.uc
 	$(INSTALL_DATA) ./files/fnportd.uc $(1)/usr/share/fnport/fnportd.uc
 	$(INSTALL_DATA) ./files/fnport-udp-policy.uc $(1)/usr/share/fnport/fnport-udp-policy.uc
 	$(INSTALL_DATA) ./files/quic_initial_vk_com.bin $(1)/usr/share/fnport/quic_initial_vk_com.bin

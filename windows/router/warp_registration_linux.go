@@ -136,13 +136,9 @@ func resolveNativeEndpoint(ctx context.Context, wan, endpoint string) (string, e
 	if err != nil {
 		return "", errors.New("invalid_native_endpoint")
 	}
-	ips, err := wanResolver(wan).LookupNetIP(ctx, "ip4", host)
-	if err == nil {
-		for _, ip := range ips {
-			if ip.IsGlobalUnicast() && !ip.IsPrivate() {
-				return net.JoinHostPort(ip.String(), port), nil
-			}
-		}
+	ips := wanLookup(wan)(ctx, host)
+	if len(ips) > 0 {
+		return net.JoinHostPort(ips[0].String(), port), nil
 	}
 	return "", errors.New("native_endpoint_dns_failed")
 }

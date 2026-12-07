@@ -17,7 +17,7 @@ func TestRouterProfileCannotImportRoutingOrListeners(t *testing.T) {
 		node[field] = "private-secret"
 		b, _ := json.Marshal(node)
 		c.Profile = string(b)
-		_, err := c.coreConfig()
+		_, err := c.coreConfig(nil)
 		if err == nil || strings.Contains(err.Error(), "private-secret") {
 			t.Fatalf("unsafe field accepted or leaked: %s", field)
 		}

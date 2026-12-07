@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
@@ -38,22 +39,19 @@ func loadDiscordData(dir string) ([]string, []string, error) {
 	return domains, voice, nil
 }
 
-func probeTunnelConnectivity(ctx context.Context, c routerConfig) bool {
-	check, stop := context.WithTimeout(ctx, 8*time.Second)
-	defer stop()
-	provider := dnsProviders[c.DNSProvider]
-	port := "443"
-	if c.DNSMode == "tls" {
-		port = "853"
-	} else if c.DNSMode == "plain" {
-		port = "53"
+func wanLookup(wan string) func(context.Context, string) []netip.Addr {
+	d := &net.Dialer{Control: boundSocket(wan, bypassMark)}
+	return func(ctx context.Context, host string) []netip.Addr {
+		return vpn.ResolveVPNNode(ctx, host, func(ctx context.Context, addr string) (net.Conn, error) {
+			return d.DialContext(ctx, "tcp4", addr)
+		})
 	}
-	link, err := dialCore(check, net.JoinHostPort(provider.IP, port))
-	if err != nil {
-		return false
-	}
-	_ = link.Close()
-	return true
+}
+
+// A TCP handshake with a local SOCKS listener cannot prove that the tunnel
+// is usable. Ask the configured resolver for its own public hostname.
+func probeTunnelConnectivity(ctx context.Context, dns *vpn.DoHClient) bool {
+	return len(dns.LookupA(ctx, dns.Provider.Host)) > 0
 }
 
 func runRouter(parent context.Context, c routerConfig, nodeName string, paths routerPaths) (result error) {
@@ -122,10 +120,14 @@ func runRouter(parent context.Context, c routerConfig, nodeName string, paths ro
 		}
 	}
 
-	config, err := c.coreConfig()
+	bootstrap := &vpn.NodeDNS{Lookup: wanLookup(c.WAN)}
+	defer bootstrap.CloseUnused()
+	config, err := c.coreConfig(bootstrap)
 	if err != nil {
 		return err
 	}
+	bootstrap.Start(ctx)
+	defer func() { cancel(); bootstrap.Wait() }()
 	core, err := startCore(ctx, paths.Core, paths.Run, config)
 	if err != nil {
 		return err
@@ -156,7 +158,7 @@ func runRouter(parent context.Context, c routerConfig, nodeName string, paths ro
 		return ctx.Err()
 	}
 
-	if !probeTunnelConnectivity(ctx, c) {
+	if !probeTunnelConnectivity(ctx, dns.doh) {
 		return errors.New("selected_connection_unreachable")
 	}
 	if status.Address == "" {
@@ -211,7 +213,7 @@ func runRouter(parent context.Context, c routerConfig, nodeName string, paths ro
 				return err
 			}
 		case <-healthTick.C:
-			if probeTunnelConnectivity(ctx, c) {
+			if probeTunnelConnectivity(ctx, dns.doh) {
 				healthFails = 0
 				continue
 			}
@@ -222,7 +224,7 @@ func runRouter(parent context.Context, c routerConfig, nodeName string, paths ro
 			healthFails = 0
 			dns.doh.CloseIdle()
 			if c.Protocol == "warp" && native != nil {
-				if report, e := selectNativeExit(ctx, native, c.Native.Endpoint); e == nil && probeTunnelConnectivity(ctx, c) {
+				if report, e := selectNativeExit(ctx, native, c.Native.Endpoint); e == nil && probeTunnelConnectivity(ctx, dns.doh) {
 					status.Colo = report.Colo
 					status.Country = report.Country
 					status.Address = report.Address

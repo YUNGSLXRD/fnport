@@ -24,11 +24,19 @@
 		}
 	},
 	"admin/services/fnport/status": {
-		"title": "Status",
+		"title": "fnport overview",
 		"order": 20,
 		"action": {
 			"type": "view",
 			"path": "fnport/status"
+		}
+	},
+	"admin/services/fnport/log": {
+		"title": "fnport log",
+		"order": 23,
+		"action": {
+			"type": "view",
+			"path": "fnport/log"
 		}
 	},
 	"admin/services/fnport/check": {
@@ -40,7 +48,7 @@
 		}
 	},
 	"admin/services/fnport/connections": {
-		"title": "Connections",
+		"title": "fnport connections",
 		"order": 25,
 		"action": {
 			"type": "view",

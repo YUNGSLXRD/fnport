@@ -2,11 +2,12 @@ package main
 
 import (
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 )
 
 // Keep only fixed service and path labels, never SNI, addresses or sockets.
@@ -30,40 +31,27 @@ const (
 	fortniteContent = "Content Service"
 )
 
-var fortniteMatchmakingHost = regexp.MustCompile(`^fortnite-matchmaking-public-service-live-[a-z0-9]+(?:-[a-z0-9]+)*\.ol\.epicgames\.com$`)
-
-// The same exact names drive the report, DNS warmup and the optional
-// tunnel preference. Shared MCP gateways are observation-only.
-var islandServices = [...]struct{ host, label string }{
-	{"cooked-content-live-cdn.epicgames.com", fortniteCDN},
-	{"content-service.bfda.live.use1a.on.epicgames.com", fortniteContent},
-	{"links-public-service-live.ol.epicgames.com", "Links"},
-	{"fn-service-discovery-live-public.ogs.live.on.epicgames.com", "Discovery"},
-}
-
-func islandService(name string) string {
-	h := strings.ToLower(strings.TrimSuffix(name, "."))
-	for _, svc := range islandServices {
-		if h == svc.host {
-			return svc.label
-		}
-	}
-	if fortniteMatchmakingHost.MatchString(h) {
-		return "служба подбора"
-	}
-	return ""
-}
-
 func (s connectionSettings) preferIslandTunnel(name string) bool {
-	return s.Enabled && s.EpicIslands && islandService(name) != ""
+	return s.Enabled && s.EpicIslands && vpn.MatchIsland(name)
 }
 
 func fortniteService(name string) string {
 	switch strings.ToLower(strings.TrimSuffix(name, ".")) {
+	case vpn.IslandCDN:
+		return fortniteCDN
+	case vpn.IslandContent:
+		return fortniteContent
+	case vpn.IslandLinks:
+		return "Links"
+	case vpn.IslandDiscovery:
+		return "Discovery"
 	case "fngw-mcp-gc-livefn.ol.epicgames.com", "mcp-gc.live.fngw.ol.epicgames.com":
 		return "общий шлюз MCP"
 	}
-	return islandService(name)
+	if vpn.MatchIsland(name) {
+		return "служба подбора"
+	}
+	return ""
 }
 
 func (h *fortniteRoutes) open(name, protocol string, at time.Time) *fortniteTCP {

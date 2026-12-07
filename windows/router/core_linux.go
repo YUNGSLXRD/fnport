@@ -3,12 +3,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -57,23 +60,65 @@ func writePrivate(path string, data []byte) error {
 	}
 	return nil
 }
-func startCore(ctx context.Context, path, dir string, config []byte) (*coreProcess, error) {
+
+// OpenWrt appends its packaging revision to the upstream version.
+var coreVersionLine = regexp.MustCompile("^sing-box version " + regexp.QuoteMeta(coreVersion) + `(-r[0-9]+)?$`)
+
+func checkCoreBinary(ctx context.Context, path string) error {
 	st, err := os.Stat(path)
 	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 {
-		return nil, errors.New("core_not_installed")
+		return errors.New("core_not_installed")
 	}
 	versionCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
 	out, err := exec.CommandContext(versionCtx, path, "version").Output()
-	cancel()
-	if err != nil || !strings.Contains(string(out), "sing-box version "+coreVersion+"\n") {
-		return nil, errors.New("core_version_mismatch")
+	lines := strings.Split(string(out), "\n")
+	if err != nil || !coreVersionLine.MatchString(strings.TrimSpace(lines[0])) {
+		return errors.New("core_version_mismatch")
+	}
+	for _, line := range lines {
+		if tags, ok := strings.CutPrefix(line, "Tags: "); ok {
+			list := strings.Split(strings.TrimSpace(tags), ",")
+			if slices.Contains(list, "with_quic") && slices.Contains(list, "with_utls") {
+				return nil
+			}
+		}
+	}
+	return errors.New("core_features_missing")
+}
+
+func checkSystemCore(ctx context.Context, path string) error {
+	st, err := os.Stat(path)
+	if err != nil || st.Sys().(*syscall.Stat_t).Uid != 0 {
+		return errors.New("core_not_installed")
+	}
+	if err := checkCoreBinary(ctx, path); err != nil {
+		return err
+	}
+	config, err := (routerConfig{Protocol: "warp", WAN: "lo"}).coreConfig(nil)
+	if err != nil {
+		return err
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(checkCtx, path, "check", "-c", "stdin")
+	cmd.Stdin = bytes.NewReader(config)
+	if cmd.Run() != nil {
+		return errors.New("core_profile_rejected")
+	}
+	return nil
+}
+
+func startCore(ctx context.Context, path, dir string, config []byte) (*coreProcess, error) {
+	if err := checkCoreBinary(ctx, path); err != nil {
+		return nil, err
 	}
 	configPath := filepath.Join(dir, "core.json")
 	if err := writePrivate(configPath, config); err != nil {
 		return nil, err
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	err = exec.CommandContext(checkCtx, path, "check", "-c", configPath).Run()
+	err := exec.CommandContext(checkCtx, path, "check", "-c", configPath).Run()
 	cancel()
 	if err != nil {
 		return nil, errors.New("core_profile_rejected")

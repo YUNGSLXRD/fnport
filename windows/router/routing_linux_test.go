@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -44,7 +46,12 @@ func TestLinuxClientProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	dns.SetDeadline(time.Now().Add(4 * time.Second))
-	query := dnsQuery(t, "account.epicgames.com", dnsmessage.TypeA)
+	islands := os.Getenv("FNPORT_ROUTER_ISLAND_TEST") == "1"
+	host := "account.epicgames.com"
+	if islands {
+		host = "cooked-content-live-cdn.epicgames.com"
+	}
+	query := dnsQuery(t, host, dnsmessage.TypeA)
 	if _, err = dns.Write(query); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +73,7 @@ func TestLinuxClientProcess(t *testing.T) {
 	if err != nil || len(answers) != 1 {
 		t.Fatal("selected LAN DNS missing address")
 	}
-	tcpCheck := func(ip, expected string) {
+	tcpCheck := func(ip, expected string, payload []byte) {
 		t.Helper()
 		conn, err := (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(ip)}}).DialContext(ctx, "tcp4", "198.51.100.9:443")
 		if err != nil {
@@ -74,14 +81,27 @@ func TestLinuxClientProcess(t *testing.T) {
 		}
 		defer conn.Close()
 		conn.SetDeadline(time.Now().Add(4 * time.Second))
-		conn.Write([]byte("hello"))
+		conn.Write(payload)
 		reply := make([]byte, len(expected))
 		if _, err = io.ReadFull(conn, reply); err != nil || string(reply) != expected {
 			t.Fatalf("LAN %s got %q: %v", ip, reply, err)
 		}
 	}
-	tcpCheck("10.88.0.2", "hello")  // SOCKS echo, proving TProxy selected the VPN.
-	tcpCheck("10.88.0.3", "direct") // The other device must bypass the VPN.
+	if islands {
+		// On one CDN address only TLS with a matching name may reach the SOCKS echo.
+		for _, name := range []string{host, "fortnite-matchmaking-public-service-live-na-east.ol.epicgames.com", "unrelated.example", "sub." + host} {
+			payload := clientHello(t, name)
+			want := "direct"
+			if name == host || name == "fortnite-matchmaking-public-service-live-na-east.ol.epicgames.com" {
+				want = string(payload[:5])
+			}
+			tcpCheck("10.88.0.2", want, payload)
+		}
+		tcpCheck("10.88.0.3", "direct", clientHello(t, host))
+	} else {
+		tcpCheck("10.88.0.2", "hello", []byte("hello"))
+		tcpCheck("10.88.0.3", "direct", []byte("hello"))
+	}
 	udp, err := (&net.Dialer{LocalAddr: &net.UDPAddr{IP: source}}).DialContext(ctx, "udp4", "198.51.100.9:9108")
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +118,7 @@ func TestLinuxClientProcess(t *testing.T) {
 	if _, err := commands.ReadString('\n'); err != nil {
 		t.Fatal(err)
 	}
-	tcpCheck("10.88.0.2", "direct") // Transport stopped: interception disabled.
+	tcpCheck("10.88.0.2", "direct", []byte("hello")) // Transport stopped: interception disabled.
 }
 
 func testSOCKSEcho(t *testing.T) (net.Listener, *sync.Map) {
@@ -162,7 +182,30 @@ func testSOCKSEcho(t *testing.T) (net.Listener, *sync.Map) {
 	return listener, destinations
 }
 
+func clientHello(t *testing.T, host string) []byte {
+	t.Helper()
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	_ = right.SetDeadline(time.Now().Add(3 * time.Second))
+	go func() { _ = tls.Client(left, &tls.Config{ServerName: host}).Handshake() }()
+	header := make([]byte, 5)
+	if _, err := io.ReadFull(right, header); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, binary.BigEndian.Uint16(header[3:]))
+	if _, err := io.ReadFull(right, data); err != nil {
+		t.Fatal(err)
+	}
+	return append(header, data...)
+}
+
 func TestLinuxSelectedClientRouting(t *testing.T) {
+	t.Run("services", func(t *testing.T) { testClientRouting(t, false) })
+	t.Run("islands", func(t *testing.T) { testClientRouting(t, true) })
+}
+
+func testClientRouting(t *testing.T, islands bool) {
 	requireNetworkNamespace(t)
 	coreFile := os.Getenv("FNPORT_TEST_SING_BOX")
 	if coreFile == "" {
@@ -225,6 +268,9 @@ func TestLinuxSelectedClientRouting(t *testing.T) {
 	}
 	child := exec.Command("unshare", "--net", executable, "-test.run=^TestLinuxClientProcess$", "-test.v")
 	child.Env = append(os.Environ(), "FNPORT_ROUTER_CLIENT_TEST=1")
+	if islands {
+		child.Env = append(child.Env, "FNPORT_ROUTER_ISLAND_TEST=1")
+	}
 	child.ExtraFiles = []*os.File{readyWrite, goRead}
 	var output bytes.Buffer
 	child.Stdout = &output
@@ -275,9 +321,14 @@ func TestLinuxSelectedClientRouting(t *testing.T) {
 	clientCommand("route", "add", "default", "via", "10.88.0.1")
 	c := routerTestConfig()
 	c.WAN = "lo"
+	c.Epic, c.EpicIslands = !islands, islands
 	c.LAN = []string{"fnp-test-r"}
 	c.Devices = []string{"10.88.0.2"}
-	c.Profile = fmt.Sprintf(`{"type":"socks","server":"127.0.0.1","server_port":%d}`, upstream.Addr().(*net.TCPAddr).Port)
+	server := "127.0.0.1"
+	if islands {
+		server = "node.example"
+	}
+	c.Profile = fmt.Sprintf(`{"type":"socks","server":"%s","server_port":%d}`, server, upstream.Addr().(*net.TCPAddr).Port)
 	if err := c.validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -287,12 +338,24 @@ func TestLinuxSelectedClientRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fw.close()
-	raw, err := c.coreConfig()
+	// Keep the node name for the core and answer only its bootstrap query.
+	bootstrap := &vpn.NodeDNS{Lookup: func(_ context.Context, name string) []netip.Addr {
+		if name != "node.example" {
+			t.Error("unrelated bootstrap query")
+			return nil
+		}
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+	}}
+	defer bootstrap.CloseUnused()
+	raw, err := c.coreConfig(bootstrap)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
 	os.Chmod(dir, 0700)
+	life, stop := context.WithCancel(t.Context())
+	bootstrap.Start(life)
+	defer func() { stop(); bootstrap.Wait() }()
 	core, err := startCore(t.Context(), coreFile, dir, raw)
 	if err != nil {
 		t.Fatal(err)

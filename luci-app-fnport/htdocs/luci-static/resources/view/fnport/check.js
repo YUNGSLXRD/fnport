@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require fnport.ui as fp';
 'require fs';
 'require poll';
 'require ui';
@@ -7,7 +8,7 @@
 
 var CHECK = '/usr/libexec/fnport-check';
 var ISSUE_URL = 'https://github.com/YUNGSLXRD/fnport/issues/new?template=provider-report.yml';
-var PASS = 26, FROZEN_MIN = 20, PKTS = 30, LOSSY = 1000;
+var PASS = 26, FROZEN_MIN = 20, PKTS = 30, LOSSY = 1000, SHORT_TAIL = 2000;
 
 function run(arg) {
 	return fs.exec(CHECK, [ arg ]).then(function(res) {
@@ -21,6 +22,7 @@ function run(arg) {
 
 // same thresholds as fnport-check
 function verdictOf(r) {
+	if (r >= SHORT_TAIL) return 'limited';
 	if (r >= LOSSY) return 'pass';
 	return r >= PASS ? 'pass' : (r >= FROZEN_MIN ? 'frozen' : (r > 0 ? 'limited' : 'silent'));
 }
@@ -30,7 +32,7 @@ function lossOf(st) {
 	var loss = 0;
 	(st.control || []).forEach(function(c) {
 		(c.replies || []).forEach(function(r) {
-			if (r >= LOSSY) loss = Math.max(loss, Math.round((PKTS - r % LOSSY) * 100 / PKTS));
+			if (r >= LOSSY && r < SHORT_TAIL) loss = Math.max(loss, Math.round((PKTS - r % LOSSY) * 100 / PKTS));
 		});
 	});
 	return loss;
@@ -40,26 +42,9 @@ function count(replies, what) {
 	return (replies || []).filter(function(r) { return verdictOf(r) == what; }).length;
 }
 
-function cityName(c) {
-	return { frankfurt: _('Frankfurt'), london: _('London'), paris: _('Paris') }[c] || _('Europe');
-}
-
-// AWS EU regions by prefix, same table as fnport-check: the report shows cities, not addresses
-function cityOf(ip) {
-	var o = ip.split('.').map(Number), x = o[0], y = o[1];
-	if ((x == 3 && y >= 64 && y <= 79) || (x == 18 && y >= 153 && y <= 159) || (x == 35 && y >= 156 && y <= 159))
-		return 'frankfurt';
-	if ((x == 3 && y >= 8 && y <= 11) || (x == 18 && ((y >= 130 && y <= 135) || (y >= 168 && y <= 171))) ||
-	    (x == 13 && y >= 40 && y <= 43) || (x == 35 && y >= 176 && y <= 179))
-		return 'london';
-	if ((x == 13 && y >= 36 && y <= 39) || (x == 15 && (y == 188 || y == 236 || y == 237)) || (x == 35 && (y == 180 || y == 181)) || (x == 51 && y == 44))
-		return 'paris';
-	return null;
-}
-
 function maskAddresses(line) {
 	return line.replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, function(ip) {
-		var c = cityOf(ip);
+		var c = fp.cityOf(ip);
 		return c ? 'aws-' + c : 'x.x.x.x';
 	});
 }
@@ -127,7 +112,7 @@ function verdictMain(st) {
 	case 'freeze_no_fake':
 		return _('The ISP freezes game UDP, but the fake file is missing, so it could not be tried.');
 	case 'unclear':
-		return _('No clear answer: no beacon froze, but some answered only part of the packets. The beacons limit replies when asked often, or the link loses packets. Try again in 15-30 minutes.');
+		return _('The results are inconclusive. Some beacons may be silent or limit their replies. Try again in 15-30 minutes.');
 	case 'no_reply':
 		return _('Epic\'s beacons did not answer. UDP to them may be blocked, or a VPN on the router takes this traffic. Please send a report.');
 	default:
@@ -136,7 +121,10 @@ function verdictMain(st) {
 }
 
 function repliesText(r) {
-	return (r || []).map(function(x) { return x >= LOSSY ? _('%d (loss)').format(x % LOSSY) : String(x); }).join(', ');
+	return (r || []).map(function(x) {
+		if (x >= SHORT_TAIL) return _('%d (same cutoff)').format(x % LOSSY);
+		return x >= LOSSY ? _('%d (loss)').format(x % LOSSY) : String(x);
+	}).join(', ');
 }
 
 function report(st, log, stats) {
@@ -149,17 +137,19 @@ function report(st, log, stats) {
 		'**%s**: %s'.format(_('Router WAN address'), wan),
 		'**%s**: %s'.format(_('Beacons found via'), src),
 		'**%s**: %s'.format(_('Without the fake (replies out of 30)'),
-			(st.control || []).map(function(c) { return cityName(c.city) + ' ' + repliesText(c.replies); }).join('; '))
+			(st.control || []).map(function(c) { return fp.cityName(c.city) + ' ' +
+				(c.fast_replies ? repliesText(c.fast_replies) + ' → ' : '') + repliesText(c.replies) +
+				(c.cutoff ? ' (' + _('Replies stop after packet %d').format(c.cutoff) + ')' : ''); }).join('; '))
 	];
 	if (st.ttl)
-		out.push('**%s** (%s): %s'.format(_('With the fake'), cityName(st.beacon),
+		out.push('**%s** (%s): %s'.format(_('With the fake'), fp.cityName(st.beacon),
 			st.ttl.map(function(e) { return 'TTL %d: %s'.format(e.ttl, repliesText(e.replies)); }).join('; ')));
 	(st.spares || []).forEach(function(sp) {
 		out.push('**%s %s**: %s'.format(_('Spare fake'), sp.fake,
 			(sp.ttl || []).map(function(e) { return 'TTL %d: %s'.format(e.ttl, repliesText(e.replies)); }).join('; ')));
 	});
 	if (st.fake_check) {
-		out.push('**%s** (%s): %s'.format(_('Same-beacon control'), cityName(st.fake_check.city), repliesText(st.fake_check.control)));
+		out.push('**%s** (%s): %s'.format(_('Same-beacon control'), fp.cityName(st.fake_check.city), repliesText(st.fake_check.control)));
 		out.push('**%s**: TTL %d: %s (%s)'.format(_('Fake at the current TTL'), st.fake_check.ttl, repliesText(st.fake_check.replies), st.fake_check.verdict || 'unclear'));
 	}
 	if (st.kill_control)
@@ -277,7 +267,7 @@ return view.extend({
 			nodes.push(E('p', { 'style': 'color:#c60' }, [ killMsg ]));
 		}
 
-		if (st.policy == 3 && st.recommended_ttl) {
+		if (st.policy == 4 && st.recommended_ttl) {
 			var selected = st.recommended_fake || st.fake;
 			var spareMatch = (st.spares || []).filter(function(sp) { return sp.fake == selected; })[0];
 			var steps = selected == st.fake ? (st.ttl || []) : ((spareMatch && spareMatch.ttl) || []);
@@ -297,28 +287,33 @@ return view.extend({
 				]));
 		}
 
-		var rows = [ E('tr', { 'class': 'tr table-titles' }, [
-			E('th', { 'class': 'th' }, _('Test')),
-			E('th', { 'class': 'th' }, _('Replies out of 30 per port')),
-			E('th', { 'class': 'th' }, _('Verdict'))
+		var rows = [ E('tr', {}, [
+			E('th', { scope: 'col' }, _('Test')),
+			E('th', { scope: 'col' }, _('Replies out of 30 per port')),
+			E('th', { scope: 'col' }, _('Verdict'))
 		]) ];
 		var row = function(name, replies) {
 			var v = count(replies, 'pass') ? _('passes') : (count(replies, 'frozen') ? _('frozen')
 				: (count(replies, 'limited') ? _('few replies') : _('no reply')));
-			rows.push(E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td' }, [ name ]),
-				E('td', { 'class': 'td' }, [ repliesText(replies) ]),
-				E('td', { 'class': 'td' }, [ v ])
+			rows.push(E('tr', {}, [
+				E('td', {}, [ name ]),
+				E('td', {}, [ repliesText(replies) ]),
+				E('td', {}, [ v ])
 			]));
 		};
-		(st.control || []).forEach(function(c) { row(_('%s, no fake').format(cityName(c.city)), c.replies); });
-		(st.ttl || []).forEach(function(e) { row(_('%s, fake TTL %d').format(cityName(st.beacon), e.ttl), e.replies); });
+		(st.control || []).forEach(function(c) {
+			var name = _('%s, no fake').format(fp.cityName(c.city));
+			if (c.fast_replies) row(name + ' · ' + _('First attempt'), c.fast_replies);
+			if (c.cutoff) name += ' · ' + _('Replies stop after packet %d').format(c.cutoff);
+			row(name, c.replies);
+		});
+		(st.ttl || []).forEach(function(e) { row(_('%s, fake TTL %d').format(fp.cityName(st.beacon), e.ttl), e.replies); });
 		(st.spares || []).forEach(function(sp) {
-			(sp.ttl || []).forEach(function(e) { row(_('%s, spare %s, TTL %d').format(cityName(st.beacon), sp.fake, e.ttl), e.replies); });
+			(sp.ttl || []).forEach(function(e) { row(_('%s, spare %s, TTL %d').format(fp.cityName(st.beacon), sp.fake, e.ttl), e.replies); });
 		});
 		if (st.fake_check) {
-			row(_('%s, no fake').format(cityName(st.fake_check.city)), st.fake_check.control);
-			row(_('%s, fake TTL %d').format(cityName(st.fake_check.city), st.fake_check.ttl), st.fake_check.replies);
+			row(_('%s, no fake').format(fp.cityName(st.fake_check.city)), st.fake_check.control);
+			row(_('%s, fake TTL %d').format(fp.cityName(st.fake_check.city), st.fake_check.ttl), st.fake_check.replies);
 			var fakeNote = st.fake_check.verdict == 'harmless'
 				? _('Both probes passed with and without the fake on the same beacon. This is not a guarantee for game servers.')
 				: (st.fake_check.verdict == 'kills'
@@ -326,9 +321,9 @@ return view.extend({
 					: _('The fake comparison is inconclusive. No setting change is recommended from it.'));
 			nodes.push(E('p', {}, [ fakeNote ]));
 		}
-		nodes.push(E('table', { 'class': 'table' }, rows));
+		nodes.push(E('div', { 'class': 'fp-scroll' }, E('table', { 'class': 'fp-table' }, rows)));
 		nodes.push(E('p', { 'class': 'cbi-section-descr' }, [
-			_('More than 25 replies, or a tagged reply past packet 25: the probe was not frozen. 20-25 replies without a later packet suggest a freeze. Fewer replies can be rate limiting, filtering or loss. A beacon result is not a game-server guarantee.')
+			_('An identical cutoff on several ports can indicate a freeze. Missing replies can also mean loss or rate limiting. Beacons do not predict every game server.')
 		]));
 
 		var ta = E('textarea', { 'class': 'cbi-input-textarea', 'readonly': '', 'rows': 14, 'style': 'width:100%;font-family:monospace' }, [ report(st, log, stats) ]);
@@ -354,7 +349,7 @@ return view.extend({
 				return this.refresh();
 		}, this), 2);
 
-		return E('div', {}, [
+		return fp.page([
 			E('h2', {}, _('ISP check')),
 			E('p', { 'class': 'cbi-map-descr' }, [
 				_('Checks packet-count freezes on Epic\'s public beacons and compares whitelist fakes and measured TTLs. Slow retries can take several minutes. Run outside a match and avoid repeated checks.')

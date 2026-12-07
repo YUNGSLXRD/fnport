@@ -99,13 +99,13 @@ jobs:
         run: sh windows/build-release.sh "$FNPORT_RELEASE_VERSION"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        if: ${{ !inputs.publish }}
         with:
           name: windows
           # the probe was a tool for building the app; releases carry the app only
           path: windows/dist/fnport-windows-v*.zip
 
   connections:
-    if: ${{ !inputs.publish }}
     name: Router connections
     runs-on: ubuntu-latest
     steps:
@@ -115,10 +115,10 @@ jobs:
           go-version: '1.26.10'
           cache: false
       - name: Build portable helpers and static cores
-        env:
-          FNPORT_RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dev' }}
         run: |
-          sh windows/build-router.sh "$FNPORT_RELEASE_VERSION"
+          version=$(sed -n 's/^PKG_VERSION:=//p' fnport/Makefile)
+          revision=$(sed -n 's/^PKG_RELEASE:=//p' fnport/Makefile)
+          sh windows/build-router.sh "v$version-r$revision"
           sh windows/build-router-core.sh
       - name: Native kernel and core integration
         run: |
@@ -135,7 +135,7 @@ jobs:
           python3 tests/prepare-openwrt.py
           sudo unshare --net env FNPORT_TEST_ROOTFS=1 sh tests/validate-openwrt.sh "$PWD/windows/dist/router-tests/rootfs"
           node tests/luci-update.js
-          for file in luci-app-fnport/htdocs/luci-static/resources/view/fnport/*.js; do node --check "$file"; done
+          for file in luci-app-fnport/htdocs/luci-static/resources/fnport/*.js luci-app-fnport/htdocs/luci-static/resources/view/fnport/*.js; do node --check "$file"; done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: router-connections
@@ -146,7 +146,7 @@ jobs:
 
   release:
     name: Attach to release
-    if: ${{ always() && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) && needs.windows.result == 'success' && (needs.connections.result == 'success' || (inputs.publish && needs.connections.result == 'skipped')) && needs.build.result == 'success' }}
+    if: ${{ always() && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) && needs.windows.result == 'success' && needs.connections.result == 'success' && needs.build.result == 'success' }}
     needs: [ build, windows, connections ]
     runs-on: ubuntu-latest
     permissions:
@@ -160,7 +160,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Reuse verified router cores for a packaging revision
+      - name: Reuse the published Windows ZIP and pinned cores for an OpenWrt revision
         if: ${{ inputs.publish }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -179,20 +179,30 @@ jobs:
             case "$file" in *'~'*) clean=$(printf '%s' "$file" | tr '~' '.'); test ! -e "$clean"; mv "$file" "$clean";; esac
           done
           python3 tools/release-layout.py public-packages "$RELEASE_VERSION"
-          unzip -j -o dist/fnport-windows-*.zip 'fnport/fnport.exe' -d attest
           (cd dist && sha256sum -- * > SHA256SUMS.txt)
+          mkdir -p attest
+          if [ "${{ inputs.publish }}" = true ]; then
+            # Only attest files produced by this run. The ZIP and cores retain their original provenance.
+            cp dist/*.ipk dist/*.apk dist/fnport-connections-linux-*.tar.gz dist/SHA256SUMS.txt attest/
+          else
+            cp dist/* attest/
+            unzip -j -o dist/fnport-windows-*.zip 'fnport/fnport.exe' -d attest
+          fi
           cat dist/SHA256SUMS.txt
 
       # GitHub's own record that these files were built here from this commit:
       # gh attestation verify <file> -R YUNGSLXRD/fnport
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
-          subject-path: |
-            dist/*
-            attest/fnport.exe
+          subject-path: attest/*
 
       - name: Publish compact downloads and separate router cores
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.version }}
-        run: python3 tools/release-layout.py publish "$RELEASE_VERSION"
+        run: |
+          if [ "${{ inputs.publish }}" = true ]; then
+            python3 tools/release-layout.py publish-revision "$RELEASE_VERSION"
+          else
+            python3 tools/release-layout.py publish "$RELEASE_VERSION"
+          fi

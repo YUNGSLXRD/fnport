@@ -318,9 +318,6 @@ msgstr ""
 msgid "More than 25 replies: the port passes. 20-25: the DPI froze the flow. Fewer than 20: the beacon limits replies or packets get lost. Even where the fake works, about half of the ports pass, which is enough for fnport."
 msgstr ""
 
-msgid "No clear answer: no beacon froze, but some answered only part of the packets. The beacons limit replies when asked often, or the link loses packets. Try again in 15-30 minutes."
-msgstr ""
-
 msgid "few replies"
 msgstr ""
 
@@ -469,4 +466,112 @@ msgid "%d (loss)"
 msgstr ""
 
 msgid "The link loses up to %d%% of packets on the way to Epic's servers: that is not a freeze, and fnport does not remove losses."
+msgstr ""
+
+msgid "fnport overview"
+msgstr ""
+
+msgid "Event source"
+msgstr ""
+
+msgid "All events"
+msgstr ""
+
+msgid "Download log"
+msgstr ""
+
+msgid "No events from this source yet."
+msgstr ""
+
+msgid "Could not read the system log."
+msgstr ""
+
+msgid "Done"
+msgstr ""
+
+msgid "Latency"
+msgstr ""
+
+msgid "Active game connections"
+msgstr ""
+
+msgid "Status unavailable"
+msgstr ""
+
+msgid "Game connection history"
+msgstr ""
+
+msgid "Game connection details are unavailable."
+msgstr ""
+
+msgid "No active game connections on the selected devices."
+msgstr ""
+
+msgid "The game service is stopped."
+msgstr ""
+
+msgid "City by IP"
+msgstr ""
+
+msgid "Device"
+msgstr ""
+
+msgid "Source port → WAN"
+msgstr ""
+
+msgid "Packets ↑ / ↓"
+msgstr ""
+
+msgid "State"
+msgstr ""
+
+msgid "Showing %d of %d connections."
+msgstr ""
+
+msgid "The connection service stopped unexpectedly."
+msgstr ""
+
+msgid "Has replies"
+msgstr ""
+
+msgid "Awaiting reply"
+msgstr ""
+
+msgid "Routed services"
+msgstr ""
+
+msgid "Selected devices"
+msgstr ""
+
+msgid "Installs or updates the components for WARP and VPN."
+msgstr ""
+
+msgid "Frozen flow"
+msgstr ""
+
+msgid "Creative maps"
+msgstr ""
+
+msgid "Island downloads and matchmaking in all modes. Works with Epic services turned off."
+msgstr ""
+
+msgid "Update the connection components to use the new settings."
+msgstr ""
+
+msgid "The downloaded helper does not match this package."
+msgstr ""
+
+msgid "%d (same cutoff)"
+msgstr ""
+
+msgid "Replies stop after packet %d"
+msgstr ""
+
+msgid "First attempt"
+msgstr ""
+
+msgid "An identical cutoff on several ports can indicate a freeze. Missing replies can also mean loss or rate limiting. Beacons do not predict every game server."
+msgstr ""
+
+msgid "The results are inconclusive. Some beacons may be silent or limit their replies. Try again in 15-30 minutes."
 msgstr ""

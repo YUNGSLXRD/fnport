@@ -217,7 +217,7 @@ msgid "fake off"
 msgstr "фейк выключен"
 
 msgid "fnport log"
-msgstr "Журнал fnport"
+msgstr "Журнал"
 
 msgid "%d connections through a passing port, %d without one, %d frozen anyway, %d remapped, fake turned off %d times, %d of %d probed ports passed"
 msgstr "соединений через проходящий порт: %d, без него: %d, замёрзло всё равно: %d, переведено на другой порт: %d, фейк отключался: %d раз, прошли проверку %d из %d портов"
@@ -319,9 +319,6 @@ msgstr "работает с"
 
 msgid "More than 25 replies: the port passes. 20-25: the DPI froze the flow. Fewer than 20: the beacon limits replies or packets get lost. Even where the fake works, about half of the ports pass, which is enough for fnport."
 msgstr "Больше 25 ответов: порт проходит. 20–25: ТСПУ заморозил соединение. Меньше 20: маяк ограничивает ответы или теряются пакеты. Даже там, где фейк работает, проходит примерно половина портов, и fnport этого достаточно."
-
-msgid "No clear answer: no beacon froze, but some answered only part of the packets. The beacons limit replies when asked often, or the link loses packets. Try again in 15-30 minutes."
-msgstr "Ясного ответа нет: ни один маяк не замёрз, но некоторые ответили только на часть пакетов. Маяки ограничивают ответы, если их часто опрашивать, или связь теряет пакеты. Повторите через 15–30 минут."
 
 msgid "few replies"
 msgstr "мало ответов"
@@ -473,8 +470,23 @@ msgstr "%d (потери)"
 msgid "The link loses up to %d%% of packets on the way to Epic's servers: that is not a freeze, and fnport does not remove losses."
 msgstr "Связь теряет до %d%% пакетов на пути к серверам Epic: это не заморозка, и fnport потери не убирает."
 
-msgid "Connections"
+msgid "fnport connections"
 msgstr "Подключения"
+
+msgid "Could not start the requested operation."
+msgstr "Не удалось запустить операцию."
+
+msgid "The operation stopped before it finished. Try again."
+msgstr "Операция прервалась. Попробуйте еще раз."
+
+msgid "An operation is already running."
+msgstr "Предыдущая операция еще выполняется."
+
+msgid "Check the WAN interface in Advanced settings."
+msgstr "Проверьте выбор WAN-интерфейса на вкладке «Дополнительно»."
+
+msgid "The selected WAN interface is unavailable. Check the internet connection."
+msgstr "Выбранный WAN-интерфейс недоступен. Проверьте подключение к интернету."
 
 msgid "Connection"
 msgstr "Подключение"
@@ -500,8 +512,23 @@ msgstr "Выход: %s"
 msgid "unknown"
 msgstr "неизвестно"
 
-msgid "At least 140 MB of free storage is required. Use external storage or extroot."
-msgstr "Нужно не менее 140 МБ свободного места. Можно использовать внешний накопитель или extroot."
+msgid "Not enough free storage to install connection components."
+msgstr "Недостаточно свободного места для установки компонентов подключения."
+
+msgid "The sing-box version has changed. Update the connection components."
+msgstr "Версия sing-box изменилась. Обновите компоненты подключения."
+
+msgid "This sing-box build lacks QUIC or uTLS. Update the connection components."
+msgstr "В этой сборке sing-box отсутствует QUIC или uTLS. Обновите компоненты подключения."
+
+msgid "Components installed, but the connection service could not restart."
+msgstr "Компоненты установлены. Не удалось перезапустить службу подключений."
+
+msgid "System package"
+msgstr "Системный пакет"
+
+msgid "Bundled with fnport"
+msgstr "Из комплекта fnport"
 
 msgid "This router architecture is not supported."
 msgstr "Архитектура этого роутера не поддерживается."
@@ -626,8 +653,8 @@ msgstr "Выберите MAC-адрес для обработки DNS по IPv4 
 msgid "Components"
 msgstr "Компоненты"
 
-msgid "Downloads a separate sing-box core and the fnport helper. At least 140 MB of free storage is required."
-msgstr "Скачивает отдельное ядро sing-box и помощник fnport. Нужно не менее 140 МБ свободного места."
+msgid "Installs the fnport helper. A compatible system sing-box is used if available."
+msgstr "Устанавливает помощник fnport. Если на роутере есть совместимый sing-box, используется системный пакет."
 
 msgid "Update components"
 msgstr "Обновить компоненты"
@@ -685,9 +712,6 @@ msgstr "Контроль на том же маяке"
 
 msgid "Control after silent fake probes"
 msgstr "Контроль после проб с фейком без ответа"
-
-msgid "More than 25 replies, or a tagged reply past packet 25: the probe was not frozen. 20-25 replies without a later packet suggest a freeze. Fewer replies can be rate limiting, filtering or loss. A beacon result is not a game-server guarantee."
-msgstr "Более 25 ответов или помеченный ответ после 25-го пакета означает, что проба не замерзла. 20-25 ответов без более позднего пакета похожи на заморозку. Меньшее число ответов возможно при ограничении частоты, фильтрации или потерях. Результат маяка не гарантирует результат на игровом сервере."
 
 msgid "Checks packet-count freezes on Epic's public beacons and compares whitelist fakes and measured TTLs. Slow retries can take several minutes. Run outside a match and avoid repeated checks."
 msgstr "Проверяет пакетную заморозку на публичных маяках Epic, сравнивает фейки и измеренные TTL. Медленные повторные пробы могут занять несколько минут. Запускайте вне матча и не повторяйте проверку часто."
@@ -773,3 +797,111 @@ msgstr "Проверьте ссылку или конфигурацию подк
 msgid "At TTL %d the fake probes stopped replying, while lower TTL %d passed all confirmation probes."
 msgstr "При TTL %d пробы с фейком перестали отвечать, а меньший TTL %d прошёл все подтверждающие проверки."
 
+
+msgid "fnport overview"
+msgstr "Сводка"
+
+msgid "Event source"
+msgstr "Источник событий"
+
+msgid "All events"
+msgstr "Все события"
+
+msgid "Download log"
+msgstr "Скачать журнал"
+
+msgid "No events from this source yet."
+msgstr "Событий пока нет."
+
+msgid "Could not read the system log."
+msgstr "Не удалось прочитать системный журнал."
+
+msgid "Done"
+msgstr "Готово"
+
+msgid "Latency"
+msgstr "Задержка"
+
+msgid "Active game connections"
+msgstr "Активные соединения игры"
+
+msgid "Status unavailable"
+msgstr "Статус недоступен"
+
+msgid "Game connection history"
+msgstr "Статистика игры по дням и часам"
+
+msgid "Game connection details are unavailable."
+msgstr "Данные об игровых соединениях пока недоступны."
+
+msgid "No active game connections on the selected devices."
+msgstr "Сейчас на выбранных устройствах нет игровых соединений."
+
+msgid "The game service is stopped."
+msgstr "Игровая служба остановлена."
+
+msgid "City by IP"
+msgstr "Город по IP"
+
+msgid "Device"
+msgstr "Устройство"
+
+msgid "Source port → WAN"
+msgstr "Порт устройства → WAN"
+
+msgid "Packets ↑ / ↓"
+msgstr "Пакеты ↑ / ↓"
+
+msgid "State"
+msgstr "Состояние"
+
+msgid "Showing %d of %d connections."
+msgstr "Показано %d из %d соединений."
+
+msgid "The connection service stopped unexpectedly."
+msgstr "Служба подключений неожиданно остановилась."
+
+msgid "Has replies"
+msgstr "Есть ответы"
+
+msgid "Awaiting reply"
+msgstr "Ожидание ответа"
+
+msgid "Routed services"
+msgstr "Через туннель"
+
+msgid "Selected devices"
+msgstr "Выбрано устройств"
+
+msgid "Installs or updates the components for WARP and VPN."
+msgstr "Устанавливает или обновляет компоненты для WARP и своего VPN."
+
+msgid "Frozen flow"
+msgstr "Заморозка"
+
+msgid "Creative maps"
+msgstr "Творческие карты"
+
+msgid "Island downloads and matchmaking in all modes. Works with Epic services turned off."
+msgstr "Загрузка островов и подбор игроков во всех режимах. Работает и при выключенных «Сервисах Epic»."
+
+msgid "Update the connection components to use the new settings."
+msgstr "Чтобы использовать новые настройки, нажмите «Обновить компоненты»."
+
+msgid "The downloaded helper does not match this package."
+msgstr "Версия загруженного помощника не совпадает с версией пакета."
+
+msgid "%d (same cutoff)"
+msgstr "%d (одинаковый обрыв)"
+
+msgid "Replies stop after packet %d"
+msgstr "Ответы прекращаются после пакета №%d"
+
+msgid "First attempt"
+msgstr "Первая попытка"
+
+msgid "An identical cutoff on several ports can indicate a freeze. Missing replies can also mean loss or rate limiting. Beacons do not predict every game server."
+msgstr "Если на нескольких портах ответы прекращаются после одного и того же пакета, возможна заморозка. Возможны также потери или ограничение частоты ответов. Результаты маяков не гарантируют работу игровых серверов."
+
+msgid "The results are inconclusive. Some beacons may be silent or limit their replies. Try again in 15-30 minutes."
+msgstr "Однозначного вывода нет. Часть маяков может молчать или ограничивать частоту ответов. Повторите проверку через 15–30 минут."

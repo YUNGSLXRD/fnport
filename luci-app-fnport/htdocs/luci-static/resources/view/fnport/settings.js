@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require fnport.ui as fp';
 'require form';
 'require network';
 'require tools.widgets as widgets';
@@ -99,6 +100,6 @@ return view.extend({
 		o.datatype = 'range(1,16)';
 		o.placeholder = '3';
 
-		return m.render();
+		return m.render().then(function(formNode) { return fp.page([ formNode ]); });
 	}
 });
