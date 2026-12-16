@@ -155,3 +155,29 @@ func TestVPNProbeFailureStage(t *testing.T) {
 		t.Fatal("unsafe diagnostic")
 	}
 }
+
+func TestVPNWatchMeasuresServerPingOnDemandAndPreservesAcrossPeriodicChecks(t *testing.T) {
+	ctx := context.Background()
+	r := &connectionRouter{}
+	pings := 0
+	w := &connectionWatch{
+		probe: func(context.Context, *connectionTransport) (vpn.ExitReport, error) {
+			return vpn.ExitReport{Country: "NL", City: "Амстердам", RTT: 240 * time.Millisecond}, nil
+		},
+		ping: func(context.Context) time.Duration {
+			pings++
+			return 37 * time.Millisecond
+		},
+	}
+	w.checkWithPing(ctx, r, true)
+	got := r.exitReport.Load()
+	if got == nil || got.ServerPing != 37*time.Millisecond || pings != 1 {
+		t.Fatalf("initial ServerPing not recorded: %+v pings=%d", got, pings)
+	}
+	// Periodic background check must keep ServerPing without re-pinging the server.
+	w.check(ctx, r)
+	got = r.exitReport.Load()
+	if got == nil || got.ServerPing != 37*time.Millisecond || pings != 1 {
+		t.Fatalf("periodic check lost ServerPing or re-pinged: %+v pings=%d", got, pings)
+	}
+}

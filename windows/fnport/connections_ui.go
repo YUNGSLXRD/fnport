@@ -132,6 +132,10 @@ type connectionView struct {
 	epicRouting     widget.Enum // "auto" or "always"
 	islands         widget.Bool
 	discord         widget.Bool
+	gameUDP         widget.Bool
+	gameUDPConfirm  bool
+	gameUDPYes      widget.Clickable
+	gameUDPNo       widget.Clickable
 	retryWindowsDNS widget.Bool
 	showConfig      widget.Bool
 	trace           widget.Bool
@@ -190,8 +194,10 @@ func (cv *connectionView) setMode(next string, now time.Time) {
 	switch next {
 	case "off":
 		cv.protocol = "off"
+		cv.gameUDPConfirm = false
 	case "warp":
 		cv.protocol = "warp"
+		cv.gameUDPConfirm = false
 	case "amneziawg":
 		cv.protocol = "amneziawg"
 		cv.config.SingleLine = false
@@ -220,6 +226,8 @@ func (cv *connectionView) load(s settings) {
 		cv.epicRouting.Value = "auto"
 	}
 	cv.discord.Value = s.Connection.Discord
+	cv.gameUDP.Value = s.Connection.GameUDP
+	cv.gameUDPConfirm = false
 	cv.retryWindowsDNS.Value = s.Connection.RetryWindowsDNS
 
 	proto := s.Connection.Protocol
@@ -410,6 +418,7 @@ func (cv *connectionView) draft() (connectionSettings, networkTraceSettings, err
 		EpicAlways:      cv.epicRouting.Value == "always",
 		EpicIslands:     cv.islands.Value,
 		Discord:         cv.discord.Value,
+		GameUDP:         cv.gameUDP.Value && (cv.mode == "amneziawg" || cv.mode == "vpn"),
 		Domains:         domains,
 		RetryWindowsDNS: cv.retryWindowsDNS.Value,
 		Processes:       connectionProcessLines(cv.processes.Text()),
@@ -850,8 +859,20 @@ func (v *view) updateConnections(gtx C) {
 		}
 	}
 
+	if cv.gameUDPYes.Clicked(gtx) {
+		cv.gameUDP.Value = true
+		cv.gameUDPConfirm = false
+	}
+	if cv.gameUDPNo.Clicked(gtx) {
+		cv.gameUDP.Value = false
+		cv.gameUDPConfirm = false
+	}
+
 	if (cv.save.Clicked(gtx) || cv.saveTop.Clicked(gtx)) && !busy {
 		connection, trace, err := cv.draft()
+		if err == nil && connection.Enabled && connection.Protocol == "warp" && !v.ctl.settings().Warp.ready() {
+			err = fmt.Errorf("сначала нажмите «Получить ключ WARP» выше, затем нажмите «Применить»")
+		}
 		cv.failed = err != nil
 		if err != nil {
 			cv.message = err.Error()
@@ -1117,9 +1138,26 @@ func (v *view) windowsDNSRetryRow(gtx C) D {
 		return D{}
 	}
 	return layout.Inset{Top: 8}.Layout(gtx, func(gtx C) D {
-		return v.switchRow(gtx, &cv.retryWindowsDNS, "Повторять сбойные DNS-запросы Windows через подключение",
-			"При сбое DNS в туннель могут попасть запросы имён от других приложений.")
+		return v.switchRow(gtx, &cv.retryWindowsDNS, "Подстраховка DNS Windows для выбранных приложений",
+			"Если обычный DNS не ответил, повторить запрос через подключение (может затронуть и другие программы).")
 	})
+}
+
+func (v *view) gameUDPConfirmBox(gtx C) D {
+	cv := &v.connections
+	return v.warningCallout(gtx, colField, 10,
+		"Направить игру через VPN?",
+		"Весь игровой трафик Fortnite пойдёт через VPN — пинг в матчах может заметно вырасти. Включайте, только если обход фейками не помогает.",
+		func(gtx C) D {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
+					return v.compactButton(gtx, &cv.gameUDPYes, "Да, включить", true, true)
+				}),
+				hspace(8),
+				layout.Rigid(func(gtx C) D {
+					return v.compactButton(gtx, &cv.gameUDPNo, "Отмена", false, true)
+				}))
+		})
 }
 
 func (v *view) connectionsBody(gtx C) D {
@@ -1129,6 +1167,8 @@ func (v *view) connectionsBody(gtx C) D {
 	}
 	cv.syncLegacyModeFromProtocol()
 	disabled := cv.applyDone != nil || cv.importing() || cv.speedRunning
+	modeOff := cv.mode == "off"
+	supportsGameUDP := cv.mode == "amneziawg" || cv.mode == "vpn"
 
 	card1 := func(gtx C) D {
 		return v.card(gtx, func(gtx C) D {
@@ -1140,7 +1180,7 @@ func (v *view) connectionsBody(gtx C) D {
 			switch cv.mode {
 			case "off":
 				kids = append(kids, layout.Rigid(func(gtx C) D {
-					return v.statusBanner(gtx, colMuted, "Подключение выключено: сервисы Epic и Discord идут напрямую через ваш интернет.", nil)
+					return v.statusBanner(gtx, colMuted, "Подключение выключено: выберите WARP, AmneziaWG или VPN выше, чтобы направлять через него сервисы Epic, творческие карты или Discord.", nil)
 				}))
 			case "warp":
 				kids = append(kids, layout.Rigid(v.warpModePanel))
@@ -1154,11 +1194,18 @@ func (v *view) connectionsBody(gtx C) D {
 	}
 
 	card2 := func(gtx C) D {
+		if modeOff {
+			defer paint.PushOpacity(gtx.Ops, 0.45).Pop()
+		}
 		return v.card(gtx, func(gtx C) D {
-			if disabled {
+			if disabled || modeOff {
 				gtx = gtx.Disabled()
 			}
-			kids := v.sectionTitle("Что направлять через подключение", "Матчи Fortnite всегда идут напрямую через fnport без лишнего пинга.")
+			cardSub := "Матчи Fortnite идут напрямую через fnport без лишнего пинга."
+			if supportsGameUDP && cv.gameUDP.Value {
+				cardSub = "Внимание: игровой трафик Fortnite пойдёт через VPN — пинг в матчах может вырасти."
+			}
+			kids := v.sectionTitle("Что направлять через подключение", cardSub)
 			kids = append(kids, layout.Rigid(func(gtx C) D {
 				return v.switchRow(gtx, &cv.epic, "Сервисы Epic", "Вход в аккаунт, магазин, обновления и голосовой чат пати")
 			}))
@@ -1176,7 +1223,7 @@ func (v *view) connectionsBody(gtx C) D {
 				layout.Rigid(v.divider),
 				vspace(10),
 				layout.Rigid(func(gtx C) D {
-					return v.switchRow(gtx, &cv.islands, "Творческие карты", "Загрузка островов и подбор игроков во всех режимах")
+					return v.switchRow(gtx, &cv.islands, "Творческие карты", "Загрузка карт и подбор на острова через подключение. Сам матч идёт напрямую; если игра открыта, перезайдите.")
 				}),
 				vspace(10),
 				layout.Rigid(v.divider),
@@ -1184,13 +1231,36 @@ func (v *view) connectionsBody(gtx C) D {
 				layout.Rigid(func(gtx C) D {
 					return v.switchRow(gtx, &cv.discord, "Discord", "Сообщения, медиафайлы, стримы и голосовые каналы")
 				}))
+			if supportsGameUDP {
+				if cv.gameUDP.Update(gtx) {
+					if cv.gameUDP.Value {
+						cv.gameUDP.Value = false
+						cv.gameUDPConfirm = true
+					} else {
+						cv.gameUDPConfirm = false
+					}
+				}
+				kids = append(kids,
+					vspace(10),
+					layout.Rigid(v.divider),
+					vspace(10),
+					layout.Rigid(func(gtx C) D {
+						return v.switchRow(gtx, &cv.gameUDP, "Игровой трафик Fortnite через VPN", "Аварийный режим, если провайдер полностью блокирует матчи. Может заметно поднять пинг.")
+					}))
+				if cv.gameUDPConfirm {
+					kids = append(kids, vspace(10), layout.Rigid(v.gameUDPConfirmBox))
+				}
+			}
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 		})
 	}
 
 	card3 := func(gtx C) D {
+		if modeOff {
+			defer paint.PushOpacity(gtx.Ops, 0.45).Pop()
+		}
 		return v.card(gtx, func(gtx C) D {
-			if disabled {
+			if disabled || modeOff {
 				gtx = gtx.Disabled()
 			}
 			kids := v.sectionTitle("Свои домены и приложения", "По одному домену в строке, поддомены включаются автоматически. Список обновляется без перезапуска.")

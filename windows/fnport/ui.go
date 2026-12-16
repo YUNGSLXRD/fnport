@@ -423,7 +423,10 @@ func (v *view) frame(gtx C) {
 		}
 	}
 	if v.power.Clicked(gtx) {
-		go v.ctl.toggle()
+		st, _ := v.ctl.state()
+		if st != stateOff || wintunCheck() == "" {
+			go v.ctl.toggle()
+		}
 	}
 	if v.openLog.Clicked(gtx) {
 		logs.Lock()
@@ -591,7 +594,12 @@ func (v *view) mainTab(gtx C) D {
 	case stateStarting:
 		sub = "Создаю адаптер…"
 	case stateOn:
-		sub = "Игра идёт через fnport: " + v.ctl.fakeLabel() + "."
+		cs := v.ctl.settings().Connection
+		if cs.gameUDPEnabled() {
+			sub = "Игра идёт через VPN (" + vpn.ProtocolLabel(cs.Protocol) + ")."
+		} else {
+			sub = "Игра идёт через fnport: " + v.ctl.fakeLabel() + "."
+		}
 	}
 	if errText != "" && st == stateOff {
 		sub, subC = "Не включилось: "+errText, colRed
@@ -607,7 +615,7 @@ func (v *view) mainTab(gtx C) D {
 }
 
 func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, s, sub string, subC color.NRGBA) D {
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+	kids := []layout.FlexChild{
 		vspace(6),
 		layout.Rigid(func(gtx C) D { return layout.Center.Layout(gtx, func(gtx C) D { return v.powerButton(gtx, st) }) }),
 		vspace(14),
@@ -621,6 +629,14 @@ func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, s, sub string, su
 			return layout.Center.Layout(gtx, l.Layout)
 		}),
 		vspace(22),
+	}
+	if vpnName := v.ctl.vpnWarning(); vpnName != "" {
+		kids = append(kids,
+			layout.Rigid(func(gtx C) D { return v.externalVPNBanner(gtx, vpnName) }),
+			vspace(12),
+		)
+	}
+	kids = append(kids,
 		layout.Rigid(v.beaconsCard),
 		vspace(12),
 		layout.Rigid(v.countersCard),
@@ -631,7 +647,43 @@ func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, s, sub string, su
 				return D{}
 			}
 			return layout.Inset{Top: 12}.Layout(gtx, v.connectionMainCard)
-		}))
+		}),
+	)
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+}
+
+func (v *view) warningCallout(gtx C, surface color.NRGBA, radius unit.Dp, title, body string, actions layout.Widget) D {
+	gtx.Constraints.Min.X = gtx.Constraints.Max.X
+	return layout.Background{}.Layout(gtx,
+		func(gtx C) D {
+			sz := gtx.Constraints.Min
+			rr := gtx.Dp(radius)
+			r := clip.UniformRRect(image.Rectangle{Max: sz}, rr)
+			paint.FillShape(gtx.Ops, surface, r.Op(gtx.Ops))
+			border := color.NRGBA{R: colYellow.R, G: colYellow.G, B: colYellow.B, A: 0x48}
+			paint.FillShape(gtx.Ops, border, clip.Stroke{Path: r.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+			return D{Size: sz}
+		},
+		func(gtx C) D {
+			return layout.Inset{Top: 14, Bottom: 14, Left: 18, Right: 18}.Layout(gtx, func(gtx C) D {
+				kids := []layout.FlexChild{
+					layout.Rigid(bold(v.label(14, colYellow, title)).Layout),
+					vspace(5),
+					layout.Rigid(v.label(13, colMuted, body).Layout),
+				}
+				if actions != nil {
+					kids = append(kids, vspace(12), layout.Rigid(actions))
+				}
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+			})
+		})
+}
+
+func (v *view) externalVPNBanner(gtx C, adapter string) D {
+	return v.warningCallout(gtx, colCard, 12,
+		fmt.Sprintf("Включён сторонний VPN («%s»)", adapter),
+		"Интернет сейчас идёт через него, поэтому обход fnport не сработает. Выключите сторонний VPN или WARP.",
+		nil)
 }
 
 func exitName(colo string) string {
@@ -766,6 +818,7 @@ func (v *view) connectionMainCard(gtx C) D {
 // powerButton: a round button with the power symbol; its colours glide between states, and a
 // bright arc runs around the ring while fnport starts
 func (v *view) powerButton(gtx C, st state) D {
+	blocked := st == stateOff && wintunCheck() != ""
 	ring, glyphC, bg := colLine, colMuted, colCard
 	switch st {
 	case stateStarting:
@@ -773,7 +826,10 @@ func (v *view) powerButton(gtx C, st state) D {
 	case stateOn:
 		ring, glyphC, bg = colGreen, colGreen, colGreenBg
 	}
-	if v.power.Hovered() && st == stateOff {
+	if blocked {
+		ring, glyphC = color.NRGBA{R: colRed.R, G: colRed.G, B: colRed.B, A: 0x80}, colGray
+		gtx = gtx.Disabled()
+	} else if v.power.Hovered() && st == stateOff {
 		ring, glyphC = colRingHover, colText
 	}
 	var m1, m2, m3 bool
@@ -1388,7 +1444,7 @@ func (v *view) checkCard(gtx C, running bool, lines []string, res *checkResult, 
 				layout.Rigid(func(gtx C) D { return v.button(gtx, &v.openIssue, "Открыть issue на GitHub", false, true) }),
 				hspace(12),
 				layout.Flexed(1, v.label(13, colGreen, v.reportMsg).Layout))
-		}), vspace(6), layout.Rigid(v.label(12, colMuted, "Копируйте сразу после ошибки. Запускать проверку не нужно. fnport проверит до двух попыток за полчаса в FortniteGame.log и покажет доступные сведения о маршрутах и портах. IP скрыты. Укажите режим и код острова.").Layout))
+		}), vspace(6), layout.Rigid(v.label(12, colMuted, "Копируйте сразу после ошибки — запускать проверку провайдера не нужно. Ваши IP-адреса скрыты; при создании issue укажите провайдера, режим игры и код острова.").Layout))
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 	})
 }

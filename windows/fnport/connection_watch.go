@@ -16,19 +16,34 @@ type connectionWatch struct {
 	manual, trouble, done chan struct{}
 	start                 func(context.Context) (*connectionTransport, error)
 	probe                 func(context.Context, *connectionTransport) (vpn.ExitReport, error)
+	ping                  func(context.Context) time.Duration
 
-	failures  int
-	nextStart time.Time
-	draining  *connectionTransport
+	failures       int
+	nextStart      time.Time
+	draining       *connectionTransport
+	lastServerPing time.Duration
 }
 
 func (r *connectionRouter) startWatch(ctx context.Context, start func(context.Context) (*connectionTransport, error)) {
 	w := &connectionWatch{
 		manual: make(chan struct{}, 1), trouble: make(chan struct{}, 1), done: make(chan struct{}),
-		start: start, probe: r.checkExit,
+		start: start, probe: r.checkExit, ping: r.measureServerPing,
 	}
 	r.watch = w
 	go w.run(ctx, r)
+}
+
+func (r *connectionRouter) measureServerPing(ctx context.Context) time.Duration {
+	if r == nil || r.settings.Protocol == "" || r.settings.Protocol == "warp" || len(r.settings.Config) == 0 {
+		return 0
+	}
+	pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	d, err := measureProfilePingFunc(pctx, r.settings.Protocol, r.settings.Config, r.settings.Final)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
 }
 
 func (r *connectionRouter) checkExit(ctx context.Context, core *connectionTransport) (vpn.ExitReport, error) {
@@ -83,8 +98,10 @@ func coreExited(c *connectionTransport) bool {
 
 func (w *connectionWatch) run(ctx context.Context, r *connectionRouter) {
 	defer close(w.done)
+	measurePing := true
 	for ctx.Err() == nil {
-		w.check(ctx, r)
+		w.checkWithPing(ctx, r, measurePing)
+		measurePing = false
 		if ctx.Err() != nil {
 			return
 		}
@@ -109,6 +126,7 @@ func (w *connectionWatch) run(ctx context.Context, r *connectionRouter) {
 			case <-exited:
 				break waiting
 			case <-w.manual:
+				measurePing = true
 				break waiting
 			case <-timer.C:
 				break waiting
@@ -123,10 +141,37 @@ func (w *connectionWatch) run(ctx context.Context, r *connectionRouter) {
 }
 
 func (w *connectionWatch) check(ctx context.Context, r *connectionRouter) {
+	w.checkWithPing(ctx, r, false)
+}
+
+func (w *connectionWatch) checkWithPing(ctx context.Context, r *connectionRouter, measurePing bool) {
 	r.probing.Store(true)
 	changes.Add(1)
 	defer func() { r.probing.Store(false); changes.Add(1) }()
 	current := r.transport.Load()
+	var pingCh chan time.Duration
+	if measurePing && w.ping != nil {
+		pingCh = make(chan time.Duration, 1)
+		go func() { pingCh <- w.ping(ctx) }()
+	}
+	applyPing := func(rep *vpn.ExitReport) {
+		if pingCh != nil {
+			if d := <-pingCh; d > 0 {
+				w.lastServerPing = d
+			}
+			pingCh = nil
+		}
+		if rep.ServerPing <= 0 && w.lastServerPing > 0 {
+			rep.ServerPing = w.lastServerPing
+		}
+	}
+	defer func() {
+		if pingCh != nil {
+			if d := <-pingCh; d > 0 {
+				w.lastServerPing = d
+			}
+		}
+	}()
 	probe := func(c *connectionTransport) (vpn.ExitReport, error) {
 		attempt, stop := context.WithTimeout(ctx, 12*time.Second)
 		defer stop()
@@ -147,6 +192,7 @@ func (w *connectionWatch) check(ctx context.Context, r *connectionRouter) {
 			logf("Подключения: доступ через VPN восстановлен")
 		}
 		w.failures = 0
+		applyPing(&report)
 		r.exitReport.Store(&report)
 		return
 	}
@@ -185,6 +231,7 @@ func (w *connectionWatch) check(ctx context.Context, r *connectionRouter) {
 		r.tcp.dns.closeIdle()
 	}
 	w.failures = 0
+	applyPing(&report)
 	r.exitReport.Store(&report)
 	logf("Подключения: проверка HTTPS прошла, новые соединения идут через перезапущенное ядро VPN")
 }

@@ -105,6 +105,7 @@ type uflow struct {
 	remaps         int
 	remapFailures  int
 	frozen         bool // reported, waiting for a remap
+	passedNoted    bool // real flow ran cleanly past 60 replies without remaps
 	last           time.Time
 	started        time.Time
 	waitingSince   time.Time // first send since the latest reply on this port
@@ -549,6 +550,10 @@ func (e *engine) watch() {
 			idle := now.Sub(f.last) > idleAfter
 			tunnel := f.tunnel
 			stalled := !idle && f.game && f.conn != nil && tunnel == nil && !f.frozen && f.stalled(now)
+			passedNow := !idle && f.game && f.conn != nil && tunnel == nil && !f.frozen && !f.passedNoted && f.remaps == 0 && f.in.Load() >= 60
+			if passedNow {
+				f.passedNoted = true
+			}
 			var port, remaps int
 			var out, in int64
 			var silent time.Duration
@@ -564,6 +569,9 @@ func (e *engine) watch() {
 				f.traceAt = time.Now()
 			}
 			f.mu.Unlock()
+			if passedNow {
+				go e.prober.noteFlowPassed(f.key.dst)
+			}
 			if traceNow {
 				e.connection.trace.udpStats(netip.AddrPortFrom(f.key.srcIP, f.key.cport), f.key.dst, networkUDPStats{QueueMaxMS: float64(f.queueMaxNS.Swap(0)) / 1e6, WriteMaxMS: float64(f.writeMaxNS.Swap(0)) / 1e6, QueueDropped: f.queueDrops.Swap(0), Out: f.totalOut.Load(), In: f.totalIn.Load(), Queued: len(f.send)})
 			}

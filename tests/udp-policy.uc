@@ -1,5 +1,5 @@
 import {
-	summarize_probes, handshake_limit, available_port, parse_game_flow,
+	summarize_probes, handshake_limit, handshake_limit_track, available_port, parse_game_flow,
 	flow_key, observe_flow, repeated_stop, can_remap, record_remap
 } from '../fnport/files/fnport-udp-policy.uc';
 
@@ -18,6 +18,22 @@ for (let got in [ 0, 12, 25, 30 ]) {
 	replies[ports[0]] = got + 1;
 	assert(handshake_limit(summarize_probes(ports, replies)) == null, 'mixed counts triggered handshake holdoff');
 }
+
+// Cross-round accumulation for default batch=2.
+let trk = { same_count_val: 0, same_count_hits: 0 };
+for (let r = 0; r < 2; r++) {
+	let p1 = 21001 + r * 2, p2 = 21002 + r * 2;
+	let rep = {};
+	rep[p1] = 25;
+	rep[p2] = 25;
+	let batch = summarize_probes([ p1, p2 ], rep);
+	assert(handshake_limit_track(trk, batch) == null, 'triggered before 6 cumulative probes');
+}
+let batch3 = summarize_probes([ 21005, 21006 ], { '21005': 25, '21006': 25 });
+assert(handshake_limit_track(trk, batch3) == 25, 'failed to trigger after 6 cumulative identical probes');
+
+let early = summarize_probes([ 21010, 21011 ], { '21010': 12, '21011': 11 });
+assert(early.early_frozen == 2 && early.limited == 2 && early.frozen == 0, 'early freeze classification');
 
 function prefix(n) {
 	return (1 << n) - 1;

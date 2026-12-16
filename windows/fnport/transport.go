@@ -35,8 +35,15 @@ type connectionSettings struct {
 	EpicAlways      bool                    `json:"epic_always,omitempty"`
 	EpicIslands     bool                    `json:"epic_islands,omitempty"`
 	Discord         bool                    `json:"discord"`
+	GameUDP         bool                    `json:"game_udp,omitempty"`
 	Final           string                  `json:"final,omitempty"`
 	Subscription    *connectionSubscription `json:"subscription,omitempty"`
+}
+
+// gameUDPEnabled reports whether Fortnite match/control UDP is explicitly routed
+// through the user's own VPN or AmneziaWG tunnel (never free WARP).
+func (s connectionSettings) gameUDPEnabled() bool {
+	return s.Enabled && s.GameUDP && s.Protocol != "" && s.Protocol != "warp" && s.Protocol != "off"
 }
 
 type connectionProtocol struct {

@@ -14,14 +14,37 @@ const (
 	IslandContent      = "content-service.bfda.live.use1a.on.epicgames.com"
 	IslandLinks        = "links-public-service-live.ol.epicgames.com"
 	IslandDiscovery    = "fn-service-discovery-live-public.ogs.live.on.epicgames.com"
+	IslandCosmo        = "cosmo.fdeb.live.use1a.on.epicgames.com"
+	IslandDataAssets   = "data-asset-directory-public-service-prod.ol.epicgames.com"
+	IslandStorage      = "fortnite-storage-live.s3.amazonaws.com"
 	MatchmakingPattern = `^fortnite-matchmaking-public-service-live-[a-z0-9]+(?:-[a-z0-9]+)*\.ol\.epicgames\.com$`
+	IslandCDNPattern   = `^cdn-[0-9]+\.qstv\.on\.epicgames\.com$`
 )
 
-var matchmakingHost = regexp.MustCompile(MatchmakingPattern)
-var IslandHosts = [...]string{IslandCDN, IslandContent, IslandLinks, IslandDiscovery}
+var (
+	matchmakingHost = regexp.MustCompile(MatchmakingPattern)
+	islandCDNHost   = regexp.MustCompile(IslandCDNPattern)
+)
+
+var IslandHosts = [...]string{
+	IslandCDN,
+	IslandContent,
+	IslandLinks,
+	IslandDiscovery,
+	IslandCosmo,
+	IslandDataAssets,
+	IslandStorage,
+}
+
+var IslandPatterns = [...]string{MatchmakingPattern, IslandCDNPattern}
 
 func IslandWarmup() []string {
-	return append([]string{"fortnite-matchmaking-public-service-live-eu.ol.epicgames.com"}, IslandHosts[:]...)
+	out := []string{
+		"fortnite-matchmaking-public-service-live-eu.ol.epicgames.com",
+		"cdn-0001.qstv.on.epicgames.com",
+		"cdn-0002.qstv.on.epicgames.com",
+	}
+	return append(out, IslandHosts[:]...)
 }
 
 func MatchIsland(name string) bool {
@@ -31,7 +54,12 @@ func MatchIsland(name string) bool {
 			return true
 		}
 	}
-	return matchmakingHost.MatchString(host)
+	return matchmakingHost.MatchString(host) || islandCDNHost.MatchString(host)
+}
+
+// IsIslandCDNHost reports whether host is a numbered qstv island asset CDN node.
+func IsIslandCDNHost(name string) bool {
+	return islandCDNHost.MatchString(strings.ToLower(strings.TrimSuffix(name, ".")))
 }
 
 // EpicDomains covers Epic Games Launcher login, store, updates, CDN, party, chat,

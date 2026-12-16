@@ -20,10 +20,11 @@ import (
 // ports, each preceded by the fake, and use a port that got all replies.
 
 const (
-	probePkts    = qos.Pkts
-	probePass    = qos.PassMin   // more than 25: no freeze; the margin is for loss
-	frozenMin    = qos.FrozenMin // a freeze stops at 24-25; far fewer is the server limiting or loss
-	probeIv      = 30 * time.Millisecond
+	probePkts      = qos.Pkts
+	probePass      = qos.PassMin   // more than 25: no freeze; the margin is for loss
+	frozenMin      = qos.FrozenMin // classic TSPU freeze stops at 20-25
+	earlyFreezeMin = 8             // newer TSPU profiles can freeze after 10-13 replies; <8 is sparse loss/rate-limiting
+	probeIv        = 30 * time.Millisecond
 	probeWait    = 400 * time.Millisecond
 	fakeGap      = 30 * time.Millisecond
 	portMin      = 20000
@@ -73,14 +74,16 @@ func (p portChoice) description(bound int) string {
 }
 
 type target struct {
-	ts           time.Time
-	good         []portChoice
-	tried        map[int]bool
-	silentRounds int
-	pauseUntil   time.Time // respect a server pause even across two assignments
-	badRounds    int       // rounds in a row without a good port, with the fake
-	answered     bool      // the server answered some probe: a silent round is its pause, not refusal
-	mode         mode
+	ts            time.Time
+	good          []portChoice
+	tried         map[int]bool
+	silentRounds  int
+	pauseUntil    time.Time // respect a server pause even across two assignments
+	badRounds     int       // rounds in a row without a good port, with the fake
+	sameCountVal  int       // repeated identical frozen count across rounds on this target
+	sameCountHits int       // cumulative ports that stopped at sameCountVal
+	answered      bool      // the server answered some probe: a silent round is its pause, not refusal
+	mode          mode
 }
 
 // An empty window is used only for standalone probes with no waiting game
@@ -398,14 +401,21 @@ func (p *prober) probe(dst netip.AddrPort, ports []int, echo bool, fake []byte, 
 
 // learn what game-port probes tell about the fake: switch to a spare when it does not work here
 func (p *prober) learn(results []int) {
-	tried, good := 0, 0
+	tried, good, early := 0, 0, 0
 	for _, got := range results {
 		if got >= probePass {
 			tried++
 			good++
 		} else if got >= frozenMin {
-			tried++ // 1-19 is the server limiting or loss, 0 is silence
+			tried++
+		} else if got >= earlyFreezeMin {
+			early++
 		}
+	}
+	// Newer TSPU profiles freeze every port at 10-13 replies. Treat a batch where at least
+	// two ports all stopped in [earlyFreezeMin, frozenMin) and none passed as freeze evidence.
+	if good == 0 && early >= 2 && tried+early == len(results) {
+		tried += early
 	}
 	if tried == 0 {
 		return
@@ -538,7 +548,7 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool, wind
 		}
 	}
 	var fresh, results []int
-	frozen, limited, silent := 0, 0, 0
+	frozen, earlyFrozen, limited, silent := 0, 0, 0, 0
 	counts := map[int]bool{}
 	for _, c := range cand {
 		r, ok := res[c]
@@ -560,21 +570,36 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool, wind
 			frozen++
 		default:
 			limited++
+			if !echo && got >= earlyFreezeMin {
+				earlyFrozen++
+			}
 		}
 	}
 	for _, c := range fresh {
 		t.good = append(t.good, portChoice{c, t.mode})
 	}
-	// no port passed with the fake two rounds running, frozen or silent (a server that answered
-	// before and went quiet is its pause, not the TTL): the DPI's reach moved, look around
-	if !echo && withFake && len(results) > 0 && len(fresh) == 0 && (frozen > 0 || (!t.answered && silent == len(results))) {
+	batchEarlyFrozen := !echo && len(fresh) == 0 && earlyFrozen >= 2 && frozen+earlyFrozen == len(results)
+	if !echo && len(fresh) == 0 && len(results) > 0 && frozen == len(results) && len(counts) == 1 {
+		if t.sameCountVal == results[0] {
+			t.sameCountHits += len(results)
+		} else {
+			t.sameCountVal, t.sameCountHits = results[0], len(results)
+		}
+	} else {
+		t.sameCountVal, t.sameCountHits = 0, 0
+	}
+	// no port passed with the fake two rounds running, frozen (including repeated 8-19 early
+	// cutoffs) or silent (a server that answered before and went quiet is its pause, not the TTL):
+	// the DPI's reach moved, look around
+	if !echo && withFake && len(results) > 0 && len(fresh) == 0 && (frozen > 0 || batchEarlyFrozen || (!t.answered && silent == len(results))) {
 		t.badRounds++
 		resuming := p.pendingTTL != nil && p.pendingTTL.target == t
 		if (t.badRounds >= 2 || resuming) && window.fits(0) {
 			t.badRounds = 0
-			if port, ok := p.searchTTL(dst, t, busy, frozen == 0, window); ok {
+			if port, ok := p.searchTTL(dst, t, busy, frozen == 0 && !batchEarlyFrozen, window); ok {
 				t.good = append(t.good, portChoice{port, modeGame})
 				t.silentRounds = 0
+				t.sameCountVal, t.sameCountHits = 0, 0
 			}
 		}
 	} else if len(fresh) > 0 {
@@ -649,18 +674,42 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool, wind
 		t.silentRounds = 0
 	}
 
-	// every port stopped at the same count: that is the server capping handshake replies for our
-	// address, not the DPI (whose verdict differs per port). Stop handshake probes for a while.
-	if !echo && len(fresh) == 0 && len(results) >= 6 && frozen == len(results) && len(counts) == 1 {
-		p.gameOffUntil = time.Now().Add(limitHoldoff)
+	// every port stopped at the same count across 6+ probes (either in one large batch or across
+	// consecutive rounds after any TTL search completed): that is the server capping handshake
+	// replies for our address. Stop holding flows on handshake probes for this server; globally
+	// hold off when a single batch proved it (or when a real flow succeeds without freezing).
+	if !echo && len(fresh) == 0 && t.sameCountHits >= 6 && p.pendingTTL == nil {
+		if len(results) >= 6 || !p.fakeOn() {
+			p.gameOffUntil = time.Now().Add(limitHoldoff)
+		}
 		t.mode = modeQoS
 		if p.fakeOn() {
 			t.mode = modeBlind
 		}
-		logf("сервер ограничивает ответы на рукопожатия, %d мин без таких проверок", int(limitHoldoff.Minutes()))
+		logf("сервер %s ограничивает ответы на рукопожатия (все пробы встали на %d), пропускаю такие проверки", dst, t.sameCountVal)
+		t.sameCountVal, t.sameCountHits = 0, 0
 		return p.refresh(dst, want, busy, window)
 	}
 	return t
+}
+
+// noteFlowPassed records that a real game flow to dst exchanged plenty of replies without
+// freezing. When handshake probes to the same server all stopped at an identical count with
+// zero passing ports, this proves handshake probing is capped while real gameplay passes.
+func (p *prober) noteFlowPassed(dst netip.AddrPort) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t := p.cachedTarget(dst)
+	if t == nil || t.mode != modeGame || len(t.good) > 0 || t.sameCountHits < 2 {
+		return
+	}
+	p.gameOffUntil = time.Now().Add(limitHoldoff)
+	t.mode = modeQoS
+	if p.fakeOn() {
+		t.mode = modeBlind
+	}
+	t.sameCountVal, t.sameCountHits = 0, 0
+	logf("игра %s идёт без заморозки при нулевых пробах: %d мин без проверок рукопожатием", dst, int(limitHoldoff.Minutes()))
 }
 
 // pick finds a good source port for a new flow to dst, probing up to maxRounds rounds;

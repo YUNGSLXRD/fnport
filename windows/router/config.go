@@ -275,7 +275,7 @@ func (c routerConfig) coreConfig(bootstrap *vpn.NodeDNS) ([]byte, error) {
 		})
 		root["route"].(map[string]any)["rules"] = []any{
 			map[string]any{"inbound": "islands", "action": "sniff", "sniffer": []string{"tls"}, "timeout": "2s"},
-			map[string]any{"inbound": "islands", "protocol": "tls", "domain": vpn.IslandHosts, "domain_regex": vpn.MatchmakingPattern, "action": "route", "outbound": "selected"},
+			map[string]any{"inbound": "islands", "protocol": "tls", "domain": vpn.IslandHosts, "domain_regex": vpn.IslandPatterns, "action": "route", "outbound": "selected"},
 			map[string]any{"inbound": "islands", "action": "route", "outbound": "wan"},
 		}
 	}

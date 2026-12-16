@@ -228,12 +228,16 @@ func (r *connectionRouter) observe(proto uint8, src, dst netip.AddrPort, domain,
 }
 
 // selectedUDP decides whether a UDP flow enters the connection tunnel while keeping
-// Fortnite match/control UDP direct through fnport's port prober.
+// Fortnite match/control UDP direct through fnport's port prober unless the user
+// explicitly opted into routing game UDP through their own VPN / AmneziaWG.
 func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool {
 	if r == nil || !r.settings.Enabled {
 		return false
 	}
 	matchPort := (dst.Port() >= 9000 && dst.Port() <= 9999) || (dst.Port() >= 15000 && dst.Port() <= 15999)
+	if (game || matchPort) && r.settings.gameUDPEnabled() {
+		return true
+	}
 	if (game || matchPort) && len(r.settings.Processes) == 0 && r.ownerLookup == nil {
 		return false
 	}

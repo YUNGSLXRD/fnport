@@ -54,9 +54,10 @@ func main() {
 		logf("%s", p)
 	}
 	// pings to the beacons leave by the physical interface even while the adapter is up
-	usePhysical(set.Adapter)
+	info, _ := usePhysical(set.Adapter)
 
 	ctl := newController(set)
+	ctl.iface = info
 	g := &gui{ctl: ctl}
 	g.check.tunnel = ctl.warpTunnel
 	t := &tray{onOpen: g.show, onToggle: ctl.toggle, onQuit: g.quitApp, accent: icon.Gray, tip: "fnport: выключен",

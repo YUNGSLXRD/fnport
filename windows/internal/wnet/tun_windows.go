@@ -48,6 +48,16 @@ func (d *wintunDev) AddRoute(p netip.Prefix) error {
 	return d.luid.AddRoute(p, netip.IPv4Unspecified(), 0)
 }
 
+var procDnsFlushResolverCache = windows.NewLazySystemDLL("dnsapi.dll").NewProc("DnsFlushResolverCache")
+
+// FlushDNSCache asks Windows DNS Client to drop stale cached entries (for example ISP CDN
+// addresses cached before fnport's DNS broker came up). Best-effort; errors are ignored.
+func FlushDNSCache() {
+	if procDnsFlushResolverCache.Find() == nil {
+		_, _, _ = procDnsFlushResolverCache.Call()
+	}
+}
+
 // OpenTun creates the adapter (removed again on Close, or when this process ends) and routes
 // the given networks into it.
 func OpenTun(name string, routes []netip.Prefix) (Dev, netip.Addr, error) {
@@ -95,6 +105,7 @@ func OpenTunWithDNS(name string, routes []netip.Prefix, dns []netip.Addr) (Dev, 
 		if err := luid.SetDNS(windows.AF_INET, dns, nil); err != nil {
 			return fail("DNS адаптера", err)
 		}
+		FlushDNSCache()
 	}
 	for _, r := range routes {
 		if err := luid.AddRoute(r, netip.IPv4Unspecified(), 0); err != nil {

@@ -105,4 +105,30 @@ func TestRecentFortniteAttemptsFile(t *testing.T) {
 	if got := recentFortniteAttempts(now); len(got) != 2 || got[0].at.Minute() != 51 || got[1].at.Minute() != 0 {
 		t.Fatalf("wanted last two attempts: %+v", got)
 	}
+	// If Fortnite restarted and active log is now empty, fall back to recent backup log.
+	write("Log file open, 12/06/26 21:00:50\r\n")
+	backup := filepath.Join(dir, "FortniteGame-backup-2026.12.06-21.00.40.log")
+	if err := os.WriteFile(backup, []byte(last), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(backup, now.Add(-time.Minute), now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := recentFortniteAttempts(now); len(got) != 1 || got[0].at.Minute() != 0 {
+		t.Fatalf("did not read recent backup log: %+v", got)
+	}
+}
+
+func TestFortniteStandaloneErrorsWithoutSummary(t *testing.T) {
+	now := time.Date(2026, 12, 6, 21, 1, 0, 0, time.UTC)
+	log := "[2026.12.06-21.00.10:123][400]LogFortIslandDownloadManager: Warning: Download for 1111-2222-3333 failed (secret-url)\r\n" +
+		"[2026.12.06-21.00.45:456][401]LogMatchmakingServiceClient: Warning: HandleError - Code: 'match.matchmaking_time_limit_exceeded.405'\r\n"
+	got := parseFortniteAttempts([]byte(log), now)
+	if len(got) != 2 || got[0].entry.download != fortniteDownloadFailed || !got[1].timedOut {
+		t.Fatalf("standalone errors not detected: %+v", got)
+	}
+	report := fortniteSnapshot{}.withFortniteAttempts("base", got)
+	if strings.Contains(report, "1111-2222-3333") || strings.Contains(report, "secret-url") {
+		t.Fatal("private data leaked from standalone error")
+	}
 }

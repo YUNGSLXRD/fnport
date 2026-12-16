@@ -403,3 +403,41 @@ func TestConnectionMenuApplyPersistsVLESS(t *testing.T) {
 		t.Fatalf("save was not submitted: %s", v.connections.message)
 	}
 }
+
+func TestGameUDPRequiresConfirmationAndNeverAppliesToWarp(t *testing.T) {
+	v := newView(newController(defaultSettings()), &pinger{}, &checker{}, nil, func() {})
+	v.connections.load(defaultSettings())
+	v.connections.setMode("vpn", time.Now())
+	v.connections.config.SetText("vless://00000000-0000-4000-8000-000000000001@127.0.0.1:443?security=tls&sni=example.org")
+	v.connections.gameUDPConfirm = true
+	router := new(input.Router)
+	frame := func() {
+		ops := new(op.Ops)
+		gtx := connectionTestContext(router, ops)
+		gtx.Constraints = layout.Exact(image.Pt(680, 1200))
+		v.warpTab(gtx)
+		router.Frame(ops)
+	}
+	frame()
+	v.connections.gameUDPNo.Click()
+	frame()
+	if v.connections.gameUDP.Value || v.connections.gameUDPConfirm {
+		t.Fatal("cancel did not dismiss game UDP confirmation")
+	}
+	v.connections.gameUDPConfirm = true
+	frame()
+	v.connections.gameUDPYes.Click()
+	frame()
+	if !v.connections.gameUDP.Value || v.connections.gameUDPConfirm {
+		t.Fatal("confirm button did not enable game UDP")
+	}
+	cs, _, err := v.connections.draft()
+	if err != nil || !cs.GameUDP || !cs.gameUDPEnabled() {
+		t.Fatalf("game UDP not saved for VPN: %+v err=%v", cs, err)
+	}
+	v.connections.setMode("warp", time.Now())
+	warpCS, _, err := v.connections.draft()
+	if err != nil || warpCS.GameUDP || warpCS.gameUDPEnabled() {
+		t.Fatalf("game UDP must never apply to WARP: %+v err=%v", warpCS, err)
+	}
+}

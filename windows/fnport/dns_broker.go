@@ -358,9 +358,10 @@ func (b *winDNSBroker) refreshServiceRoutes(ctx context.Context, tunnelReady boo
 			if useTunnelDoH && tunnelReady {
 				ips = append(ips, b.dohPrimary.LookupA(ctx, host)...)
 			}
-			if !useTunnelDoH || len(ips) == 0 {
-				ips = append(ips, lookupAllContext(ctx, host)...)
-			}
+			// Always merge local/public DNS answers too: GeoDNS CDNs (cooked-content, qstv,
+			// matchmaking) return different edge IPs inside the tunnel vs what Windows/Fortnite
+			// may already have cached before enabling Connections.
+			ips = append(ips, lookupAllContext(ctx, host)...)
 			newIPs := b.leases.AddStatic(svc, ips, 15*time.Minute)
 			addedCount += b.installIPs(newIPs)
 		}

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -98,18 +99,65 @@ func (b *NodeDNS) serve(ctx context.Context) {
 	stop := context.AfterFunc(ctx, func() { b.socket.Close() })
 	defer stop()
 	defer b.socket.Close()
-	var packet [1024]byte
+
 	// Only configured names can enter this bounded cache. Coalesce bursts of
-	// queries while sing-box is filling its own cache or an upstream is down.
+	// queries across goroutines so retries never block behind a 4.5s DoH lookup.
 	type recentAnswer struct {
 		ips   []netip.Addr
 		until time.Time
 	}
-	recent := make(map[string]recentAnswer)
+	type inflight struct {
+		done chan struct{}
+		ips  []netip.Addr
+	}
+	var (
+		mu      sync.Mutex
+		recent  = make(map[string]recentAnswer)
+		pending = make(map[string]*inflight)
+		sem     = make(chan struct{}, 8)
+		wg      sync.WaitGroup
+	)
+	lookupCached := func(name string) []netip.Addr {
+		for {
+			mu.Lock()
+			if entry, ok := recent[name]; ok && time.Now().Before(entry.until) {
+				mu.Unlock()
+				return entry.ips
+			}
+			if call := pending[name]; call != nil {
+				mu.Unlock()
+				select {
+				case <-call.done:
+					return call.ips
+				case <-ctx.Done():
+					return nil
+				}
+			}
+			call := &inflight{done: make(chan struct{})}
+			pending[name] = call
+			mu.Unlock()
+
+			ips := b.Lookup(ctx, name)
+			ttl := 2 * time.Second
+			if len(ips) > 0 {
+				ttl = 30 * time.Second
+			}
+			mu.Lock()
+			recent[name] = recentAnswer{ips: ips, until: time.Now().Add(ttl)}
+			delete(pending, name)
+			call.ips = ips
+			close(call.done)
+			mu.Unlock()
+			return ips
+		}
+	}
+
+	var packet [1024]byte
+loop:
 	for ctx.Err() == nil {
 		n, peer, err := b.socket.ReadFromUDPAddrPort(packet[:])
 		if err != nil {
-			return
+			break
 		}
 		if !peer.Addr().IsLoopback() || n == len(packet) {
 			continue
@@ -123,35 +171,43 @@ func (b *NodeDNS) serve(ctx context.Context) {
 		if q.Class != dnsmessage.ClassINET || !b.hosts[name] {
 			continue
 		}
-		response := dnsmessage.Message{Header: dnsmessage.Header{ID: query.ID, Response: true, RecursionDesired: query.RecursionDesired, RecursionAvailable: true}, Questions: query.Questions}
-		if q.Type == dnsmessage.TypeA {
-			entry := recent[name]
-			if time.Now().After(entry.until) {
-				entry.ips = b.Lookup(ctx, name)
-				entry.until = time.Now().Add(2 * time.Second)
-				recent[name] = entry
-			}
-			for _, ip := range entry.ips {
-				if !ip.Is4() {
-					continue
-				}
-				response.Answers = append(response.Answers, dnsmessage.Resource{
-					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: q.Class, TTL: 60},
-					Body:   &dnsmessage.AResource{A: ip.As4()},
-				})
-				if len(response.Answers) == 8 {
-					break
-				}
-			}
-			if len(response.Answers) == 0 && ctx.Err() == nil {
-				response.RCode = dnsmessage.RCodeServerFailure
-				if b.OnFailure != nil {
-					b.OnFailure()
-				}
-			}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
 		}
-		if wire, err := response.Pack(); err == nil {
-			_, _ = b.socket.WriteToUDPAddrPort(wire, peer)
-		}
+		wg.Add(1)
+		go func(query dnsmessage.Message, q dnsmessage.Question, name string, peer netip.AddrPort) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			response := dnsmessage.Message{
+				Header:    dnsmessage.Header{ID: query.ID, Response: true, RecursionDesired: query.RecursionDesired, RecursionAvailable: true},
+				Questions: query.Questions,
+			}
+			if q.Type == dnsmessage.TypeA {
+				for _, ip := range lookupCached(name) {
+					if !ip.Is4() {
+						continue
+					}
+					response.Answers = append(response.Answers, dnsmessage.Resource{
+						Header: dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: q.Class, TTL: 60},
+						Body:   &dnsmessage.AResource{A: ip.As4()},
+					})
+					if len(response.Answers) == 8 {
+						break
+					}
+				}
+				if len(response.Answers) == 0 && ctx.Err() == nil {
+					response.RCode = dnsmessage.RCodeServerFailure
+					if b.OnFailure != nil {
+						b.OnFailure()
+					}
+				}
+			}
+			if wire, err := response.Pack(); err == nil {
+				_, _ = b.socket.WriteToUDPAddrPort(wire, peer)
+			}
+		}(query, q, name, peer)
 	}
+	wg.Wait()
 }

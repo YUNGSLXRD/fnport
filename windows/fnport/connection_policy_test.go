@@ -267,3 +267,37 @@ func TestRejectIncompleteWarpBeforeSaving(t *testing.T) {
 		t.Fatal("disabled WARP requires a key", err)
 	}
 }
+
+func TestSelectedUDPGameRouteOptIn(t *testing.T) {
+	src := netip.MustParseAddrPort("192.168.1.10:55000")
+	ports := []uint16{9035, 15035}
+	for _, tc := range []struct {
+		name     string
+		protocol string
+		gameUDP  bool
+		want     bool
+	}{
+		{"vless default keeps game direct", "vless", false, false},
+		{"vless opt-in routes game UDP", "vless", true, true},
+		{"amneziawg opt-in routes game UDP", "amneziawg", true, true},
+		{"warp must never route game UDP", "warp", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &connectionRouter{
+				settings: connectionSettings{
+					Enabled:  true,
+					Protocol: tc.protocol,
+					GameUDP:  tc.gameUDP,
+				},
+			}
+			for _, p := range ports {
+				dst := netip.MustParseAddrPort("18.157.38.117:" + strings.TrimSpace(map[uint16]string{9035: "9035", 15035: "15035"}[p]))
+				for _, gameFlag := range []bool{true, false} {
+					if got := r.selectedUDP(src, dst, gameFlag); got != tc.want {
+						t.Fatalf("port %d (game=%v): got %v, want %v", p, gameFlag, got, tc.want)
+					}
+				}
+			}
+		})
+	}
+}

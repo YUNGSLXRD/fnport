@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
@@ -103,5 +104,41 @@ func TestAdaptiveEchoSelection(t *testing.T) {
 	rs := map[int]probeReply{1: prefix(12), 2: {got: 12, echoes: qos.Echoes(1<<12-1) << 18}, 3: prefix(30)}
 	if stop, _ := echoBoundary(rs); stop != 0 {
 		t.Fatal("gaps counted as a cutoff")
+	}
+}
+
+func TestEarlyFreezeLearnCountsBatchNotSparse(t *testing.T) {
+	cfg := testConfig()
+	p := newProber(cfg, &counters{})
+	// Sparse replies (< earlyFreezeMin) must never count as fake failures.
+	for i := 0; i < 10; i++ {
+		p.learn([]int{6, 6})
+	}
+	if p.fakeTries != 0 {
+		t.Fatalf("sparse replies counted toward fakeTries: %d", p.fakeTries)
+	}
+	// A single 12-reply port mixed with silence is not a clean early-freeze batch.
+	p.learn([]int{12, 0})
+	if p.fakeTries != 0 {
+		t.Fatalf("mixed early/silent batch counted toward fakeTries: %d", p.fakeTries)
+	}
+	// Repeated 11-13 reply batches (new TSPU cutoff) must drive fake switching.
+	for i := 0; i < 8; i++ {
+		p.learn([]int{11, 13})
+	}
+	if p.stat.snapshot().FakeSwitch != 1 {
+		t.Fatalf("repeated 11-13 reply freezes did not switch fake (tries=%d, switches=%d)", p.fakeTries, p.stat.snapshot().FakeSwitch)
+	}
+}
+
+func TestNoteFlowPassedDisablesCappedHandshakeProbes(t *testing.T) {
+	cfg := testConfig()
+	p := newProber(cfg, &counters{})
+	dst := netip.MustParseAddrPort("198.51.100.10:15002")
+	tg := p.target(dst)
+	tg.sameCountVal, tg.sameCountHits = 25, 4
+	p.noteFlowPassed(dst)
+	if tg.mode != modeBlind || p.gameOffUntil.IsZero() {
+		t.Fatalf("capped handshake probes not disabled after healthy game flow: mode=%v offUntil=%v", tg.mode, p.gameOffUntil)
 	}
 }

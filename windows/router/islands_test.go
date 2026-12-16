@@ -39,16 +39,17 @@ func TestIslandDNSAndClientScope(t *testing.T) {
 			t.Fatal(host)
 		}
 	}
+	wantCount := len(vpn.IslandWarmup()) + 1
 	rows, _ := cache.snapshot(time.Now())
-	if len(rows) != 6 {
-		t.Fatal("missing DNS leases", len(rows))
+	if len(rows) != wantCount {
+		t.Fatal("missing DNS leases", len(rows), "want", wantCount)
 	}
 	for _, r := range rows {
 		if r.Service != "islands" {
 			t.Fatal("broad rule for island lease")
 		}
 	}
-	for _, host := range []string{"epicgames.com", "fngw-mcp-gc-livefn.ol.epicgames.com", "account.epicgames.com", "sub." + vpn.IslandCDN, vpn.IslandCDN + ".example", "fortnite-matchmaking-public-service-live-.ol.epicgames.com", "fortnite-matchmaking-public-service-live-eu.ol.epicgames.com.example", "ping-eu.ds.on.epicgames.com", "qosping-eu.ol.epicgames.com"} {
+	for _, host := range []string{"epicgames.com", "fngw-mcp-gc-livefn.ol.epicgames.com", "account.epicgames.com", "sub." + vpn.IslandCDN, vpn.IslandCDN + ".example", "cdn-bad.qstv.on.epicgames.com", "fortnite-matchmaking-public-service-live-.ol.epicgames.com", "fortnite-matchmaking-public-service-live-eu.ol.epicgames.com.example", "ping-eu.ds.on.epicgames.com", "qosping-eu.ol.epicgames.com"} {
 		if b.service(host) != "" {
 			t.Fatal("overbroad service", host)
 		}

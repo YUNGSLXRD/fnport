@@ -272,7 +272,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	viaTunnel := false
 	tunnelLabel := t.epicTunnelLabel()
 	var cut atomic.Bool
-	if listed && t.warpBadRecently(shown) {
+	if listed && !preferIsland && t.warpBadRecently(shown) {
 		listed = false
 	}
 	if listed {
@@ -407,9 +407,9 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 						} else if w != nil {
 							healthy = w.works()
 						}
-						if healthy {
+						if healthy && !preferIsland {
 							t.markWarpBad(shown, "встало посреди ответа")
-						} else if !useNonWarpTunnel {
+						} else if !healthy && !useNonWarpTunnel {
 							select {
 							case t.warpStall <- struct{}{}:
 							default:
@@ -477,7 +477,9 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 		if w != nil {
 			w.fails.Add(1)
 		}
-		t.markWarpBad(shown, "ничего не вернул")
+		if !preferIsland {
+			t.markWarpBad(shown, "ничего не вернул")
+		}
 	}
 }
 

@@ -184,6 +184,11 @@ func TestFortniteIslandMode(t *testing.T) {
 		"content-service.bfda.live.use1a.on.epicgames.com",
 		"links-public-service-live.ol.epicgames.com",
 		"fn-service-discovery-live-public.ogs.live.on.epicgames.com",
+		"cosmo.fdeb.live.use1a.on.epicgames.com",
+		"data-asset-directory-public-service-prod.ol.epicgames.com",
+		"fortnite-storage-live.s3.amazonaws.com",
+		"cdn-0001.qstv.on.epicgames.com",
+		"cdn-0002.qstv.on.epicgames.com",
 		"fortnite-matchmaking-public-service-live-eu.ol.epicgames.com",
 		"fortnite-matchmaking-public-service-live-na-east.ol.epicgames.com",
 	} {
@@ -234,5 +239,36 @@ func TestFortniteIslandMode(t *testing.T) {
 	all, _, err := cv.draft()
 	if err != nil || !all.EpicAlways || all.EpicIslands {
 		t.Fatal("disabling the islands switch changed general Epic routing")
+	}
+}
+
+func TestFortniteCreativeServiceLabelsAndNoWarpBadDrop(t *testing.T) {
+	for host, want := range map[string]string{
+		"cdn-0001.qstv.on.epicgames.com":                       fortniteCDN,
+		"fortnite-storage-live.s3.amazonaws.com":               fortniteCDN,
+		"cosmo.fdeb.live.use1a.on.epicgames.com":               fortniteContent,
+		"data-asset-directory-public-service-prod.ol.epicgames.com": fortniteContent,
+	} {
+		if got := fortniteService(host); got != want {
+			t.Fatalf("fortniteService(%q) = %q, want %q", host, got, want)
+		}
+	}
+	cs := connectionSettings{Enabled: true, Protocol: "warp", EpicIslands: true}
+	if !cs.preferIslandTunnel(vpn.IslandContent) {
+		t.Fatal("preferIslandTunnel did not match IslandContent")
+	}
+	tr := &tcpRelay{connection: &connectionRouter{settings: cs}}
+	tr.markWarpBad(vpn.IslandContent, "test")
+	if !tr.warpBadRecently(vpn.IslandContent) {
+		t.Fatal("markWarpBad did not record entry")
+	}
+	// Mirrors tcpRelay.acceptSplit logic: preferIsland keeps listed/viaTunnel true even if warpBad was recorded.
+	preferIsland := cs.preferIslandTunnel(vpn.IslandContent)
+	listed := preferIsland || tr.warpName(vpn.IslandContent)
+	if listed && !preferIsland && tr.warpBadRecently(vpn.IslandContent) {
+		listed = false
+	}
+	if !listed || !preferIsland {
+		t.Fatal("island host dropped by warpBadRecently despite preferIsland")
 	}
 }

@@ -203,7 +203,11 @@ func (c *controller) applyLocked(s settings) error {
 
 	logf("настройки сохранены")
 	if st != stateOn {
-		usePhysical(s.Adapter)
+		if info, err := usePhysical(s.Adapter); err == nil {
+			c.mu.Lock()
+			c.iface = info
+			c.mu.Unlock()
+		}
 	} else if sameRunningConfig(old, s) {
 		if tcp != nil && tcp.dns != nil && (!slices.Equal(s.Connection.Domains, old.Connection.Domains) || s.Connection.RetryWindowsDNS != old.Connection.RetryWindowsDNS) {
 			tcp.dns.replaceDomains(tcp.ctx, s.Connection.Domains, s.Connection.RetryWindowsDNS)
@@ -224,6 +228,18 @@ func (c *controller) state() (state, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.st, c.err
+}
+
+// vpnWarning returns the adapter alias when Windows currently routes internet
+// through a third-party VPN/WARP interface that conflicts with fnport.
+func (c *controller) vpnWarning() string {
+	c.mu.Lock()
+	iface := c.iface
+	c.mu.Unlock()
+	if iface.Tunnel && iface.Alias != "" {
+		return iface.Alias
+	}
+	return ""
 }
 
 // startFromCheck applies only the recommendation's fake fields: the rest of the settings may
@@ -307,6 +323,9 @@ func (c *controller) start() {
 	}
 	if helper != nil {
 		logf("Подключение %s: ядро готово; сервисы Epic: %t, Discord: %t", vpn.ProtocolLabel(set.Connection.Protocol), set.Connection.Epic, set.Connection.Discord)
+	}
+	if set.Connection.gameUDPEnabled() {
+		logf("Подключения: игровой трафик Fortnite направлен через %s (по выбору пользователя)", vpn.ProtocolLabel(set.Connection.Protocol))
 	}
 
 	// Only full-process rules need 0.0.0.0/1 + 128.0.0.0/1. Service and domain rules

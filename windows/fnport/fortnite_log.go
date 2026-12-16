@@ -17,12 +17,58 @@ const (
 
 // Only the report button reads this file. Read a bounded snapshot, even if
 // Fortnite keeps appending to the log while the report is being prepared.
+// If the player already restarted Fortnite before copying the report, fall back
+// to the newest recent backup log in the same folder.
 func recentFortniteAttempts(now time.Time) []fortniteAttempt {
 	root := os.Getenv("LOCALAPPDATA")
 	if root == "" {
 		return nil
 	}
-	f, err := openFortniteLog(filepath.Join(root, "FortniteGame", "Saved", "Logs", "FortniteGame.log"))
+	dir := filepath.Join(root, "FortniteGame", "Saved", "Logs")
+	if got := readFortniteLogFile(filepath.Join(dir, "FortniteGame.log"), now); len(got) > 0 {
+		return got
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	type backup struct {
+		name string
+		mod  time.Time
+	}
+	var backups []backup
+	cutoff := now.Add(-fortniteWindow - 5*time.Minute)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "FortniteGame-backup-") || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.ModTime().Before(cutoff) {
+			continue
+		}
+		backups = append(backups, backup{name: name, mod: info.ModTime()})
+	}
+	for i := 0; i < len(backups); i++ {
+		for j := i + 1; j < len(backups); j++ {
+			if backups[j].mod.After(backups[i].mod) {
+				backups[i], backups[j] = backups[j], backups[i]
+			}
+		}
+	}
+	for i := 0; i < len(backups) && i < 2; i++ {
+		if got := readFortniteLogFile(filepath.Join(dir, backups[i].name), now); len(got) > 0 {
+			return got
+		}
+	}
+	return nil
+}
+
+func readFortniteLogFile(path string, now time.Time) []fortniteAttempt {
+	f, err := openFortniteLog(path)
 	if err != nil {
 		return nil
 	}
@@ -221,6 +267,53 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 	}
 	finish()
 	collectFortniteDetails(data, attempts, sources)
+	if len(attempts) == 0 {
+		attempts = parseStandaloneFortniteErrors(data, now)
+	}
+	return attempts
+}
+
+// Fallback when the game closed or aborted before writing Matchmaking Flow Summary:
+// still report fixed localized labels for standalone matchmaking timeouts or island
+// download failures within fortniteWindow, without copying any raw game text.
+func parseStandaloneFortniteErrors(data []byte, now time.Time) []fortniteAttempt {
+	var attempts []fortniteAttempt
+	add := func(a fortniteAttempt) {
+		if len(attempts) == 2 {
+			attempts = attempts[1:]
+		}
+		attempts = append(attempts, a)
+	}
+	for raw := range bytes.Lines(data) {
+		line := bytes.TrimSpace(raw)
+		if len(line) < 32 || line[0] != '[' || line[25] != '[' {
+			continue
+		}
+		at := fortniteTime(line)
+		if at.IsZero() || at.Before(now.Add(-fortniteWindow)) || at.After(now.Add(5*time.Second)) {
+			continue
+		}
+		_, rest, ok := bytes.Cut(line[26:], []byte("]"))
+		if !ok {
+			continue
+		}
+		category, body, _ := bytes.Cut(rest, []byte(":"))
+		switch string(category) {
+		case "LogMatchmakingServiceClient":
+			if (bytes.Contains(body, []byte("HandleError")) || bytes.Contains(body, []byte("HandleWebSocketMessage"))) &&
+				bytes.Contains(body, []byte("match.matchmaking_time_limit_exceeded.405")) {
+				add(fortniteAttempt{at: at.In(now.Location()), failed: fortniteStages["Call Matchmaking Service"], timedOut: true})
+			}
+		case "LogFortIslandDownloadManager":
+			if match := fortniteDownload.FindSubmatch(fortniteLogMessage(body)); match != nil && bytes.Equal(match[2], []byte("failed")) {
+				add(fortniteAttempt{
+					at:     at.In(now.Location()),
+					failed: fortniteStages["Download Content"],
+					entry:  fortniteEntry{download: fortniteDownloadFailed},
+				})
+			}
+		}
+	}
 	return attempts
 }
 

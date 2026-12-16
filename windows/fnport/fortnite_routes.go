@@ -36,10 +36,11 @@ func (s connectionSettings) preferIslandTunnel(name string) bool {
 }
 
 func fortniteService(name string) string {
-	switch strings.ToLower(strings.TrimSuffix(name, ".")) {
-	case vpn.IslandCDN:
+	host := strings.ToLower(strings.TrimSuffix(name, "."))
+	switch host {
+	case vpn.IslandCDN, vpn.IslandStorage:
 		return fortniteCDN
-	case vpn.IslandContent:
+	case vpn.IslandContent, vpn.IslandCosmo, vpn.IslandDataAssets:
 		return fortniteContent
 	case vpn.IslandLinks:
 		return "Links"
@@ -48,7 +49,10 @@ func fortniteService(name string) string {
 	case "fngw-mcp-gc-livefn.ol.epicgames.com", "mcp-gc.live.fngw.ol.epicgames.com":
 		return "общий шлюз MCP"
 	}
-	if vpn.MatchIsland(name) {
+	if vpn.IsIslandCDNHost(host) {
+		return fortniteCDN
+	}
+	if vpn.MatchIsland(host) {
 		return "служба подбора"
 	}
 	return ""

@@ -23,6 +23,7 @@ import (
 	"gioui.org/widget"
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
 	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
+	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
 
 func TestPreview(t *testing.T) {
@@ -93,9 +94,9 @@ func TestPreview(t *testing.T) {
 		tab   tab
 		st    state
 		theme string
-	}{{"main-on", tabMain, stateOn, "dark"}, {"main-vless", tabMain, stateOn, "dark"}, {"main-off", tabMain, stateOff, "dark"}, {"summary", tabSummary, stateOn, "dark"},
+	}{{"main-on", tabMain, stateOn, "dark"}, {"main-vless", tabMain, stateOn, "dark"}, {"main-vpn-warn", tabMain, stateOn, "dark"}, {"main-no-wintun", tabMain, stateOff, "dark"}, {"main-off", tabMain, stateOff, "dark"}, {"summary", tabSummary, stateOn, "dark"},
 		{"log", tabLog, stateOn, "dark"}, {"warp", tabWarp, stateOff, "dark"}, {"connections-warp", tabWarp, stateOn, "dark"},
-		{"connections-vless", tabWarp, stateOff, "dark"}, {"connections-awg", tabWarp, stateOff, "dark"},
+		{"connections-vless", tabWarp, stateOff, "dark"}, {"connections-game-udp-confirm", tabWarp, stateOff, "dark"}, {"connections-game-udp-on", tabWarp, stateOff, "dark"}, {"connections-awg", tabWarp, stateOff, "dark"},
 		{"connections-subscription", tabWarp, stateOff, "dark"}, {"connections-light", tabWarp, stateOff, "light"},
 		{"connections-processes", tabWarp, stateOff, "dark"}, {"switch-middle", tabWarp, stateOff, "dark"},
 		{"settings", tabSettings, stateOff, "dark"}, {"settings2", tabSettings, stateOff, "dark"},
@@ -106,6 +107,16 @@ func TestPreview(t *testing.T) {
 		{"readme", tabMain, stateOn, "dark"}} {
 		ctl.set = defaultSettings()
 		ctl.extExit = nil
+		ctl.iface = wnet.IfaceInfo{}
+		wintunCheck = func() string { return "" }
+		if tc.name == "main-vpn-warn" {
+			ctl.iface = wnet.IfaceInfo{Alias: "happ-tun", Tunnel: true}
+		}
+		if tc.name == "main-no-wintun" {
+			wintunCheck = func() string {
+				return "Рядом с fnport.exe нет wintun.dll: распакуйте архив целиком в обычную папку и проверьте карантин антивируса."
+			}
+		}
 		ping.list = []beacon{
 			{City: "Франкфурт", Addr: netip.MustParseAddr("3.66.90.173"), RTT: 61 * time.Millisecond, Checked: true},
 			{City: "Лондон", Addr: netip.MustParseAddr("18.133.162.202"), RTT: 112 * time.Millisecond, Checked: true},
@@ -134,6 +145,7 @@ func TestPreview(t *testing.T) {
 			ping.list[1].RTT, ping.list[2].RTT = 78*time.Millisecond, 72*time.Millisecond
 		}
 		v.tab, ctl.st, ctl.set.Theme = tc.tab, tc.st, tc.theme
+		v.switches = nil
 		if tc.tab == tabWarp {
 			v.warpPage.Position = layout.Position{}
 			v.connections.load(ctl.settings())
@@ -151,14 +163,25 @@ func TestPreview(t *testing.T) {
 				s.Connection.Discord = true
 				ctl.set = s
 				v.connections.load(s)
-			case "connections-vless":
+			case "connections-vless", "connections-game-udp-confirm", "connections-game-udp-on":
 				vlessLink := "vless://00000000-0000-4000-8000-000000000001@nl.example.org:443?security=reality&pbk=test&sni=www.microsoft.com#NL"
 				v.connections.setMode("vpn", time.Time{})
 				v.connections.config.SetText(vlessLink)
 				v.connections.imports.nodePings = map[string]profilePingState{
 					"single:" + vlessLink: {RTT: 38 * time.Millisecond, Checked: true, OK: true},
 				}
+				v.connections.islands.Value = true
 				v.connections.discord.Value = true
+				if tc.name == "connections-game-udp-confirm" {
+					v.connections.gameUDPConfirm = true
+					v.warpPage.Position.Offset = int(304 * scale)
+					v.warpPage.Position.BeforeEnd = false
+				}
+				if tc.name == "connections-game-udp-on" {
+					v.connections.gameUDP.Value = true
+					v.warpPage.Position.Offset = int(216 * scale)
+					v.warpPage.Position.BeforeEnd = false
+				}
 			case "connections-subscription", "connections-light":
 				richSub := "vless://00000000-0000-4000-8000-000000000001@de.example:443?security=tls#\U0001F1E9\U0001F1EA%20%D0%93%D0%B5%D1%80%D0%BC%D0%B0%D0%BD%D0%B8%D1%8F%20%C2%B7%20Frankfurt\n" +
 					"hy2://pass@nl.example:443?sni=nl.example#\U0001F1F3\U0001F1F1%20%D0%9D%D0%B8%D0%B4%D0%B5%D1%80%D0%BB%D0%B0%D0%BD%D0%B4%D1%8B%20%C2%B7%20Amsterdam\n" +

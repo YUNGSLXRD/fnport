@@ -24,7 +24,7 @@ import { popen, readfile, writefile, rename, mkdir } from 'fs';
 import { cursor } from 'uci';
 import { record_echo, ECHO_PKTS } from './fnport-echo.uc';
 import {
-	PROBE_PASS, FROZEN_MIN, summarize_probes, handshake_limit, available_port,
+	PROBE_PASS, FROZEN_MIN, EARLY_FROZEN_MIN, summarize_probes, handshake_limit, handshake_limit_track, available_port,
 	parse_game_flow, flow_key, observe_flow, repeated_stop, can_remap, record_remap
 } from './fnport-udp-policy.uc';
 
@@ -420,11 +420,14 @@ function probe_ports(t, want, used, require_all) {
 
 // what probes of a game port tell about the network: does the fake work, is there a freeze at all
 function learn(results, with_fake) {
-	let tried = 0, good = 0;
+	let tried = 0, good = 0, early = 0;
 	for (let got in results) {
 		if (got >= PROBE_PASS) { tried++; good++; }
-		else if (got >= FROZEN_MIN) tried++;  // 1-19 is the server limiting or loss, 0 is silence
+		else if (got >= FROZEN_MIN) tried++;
+		else if (got >= EARLY_FROZEN_MIN) early++;
 	}
+	if (!good && early >= 2 && tried + early == length(results))
+		tried += early;
 	if (!tried) return;
 	if (with_fake) {
 		fake_tries += tried; fake_good += good;
@@ -464,6 +467,8 @@ function refresh_target(ip, dport, want, used) {
 			tried: {},
 			silent_rounds: 0,
 			bad_rounds: 0,
+			same_count_val: 0,
+			same_count_hits: 0,
 			answered: false,
 			pause_until: 0,
 			mode: time() < game_probe_off_until ? (fake_on() ? 'blind' : 'qos') : 'game'
@@ -521,10 +526,14 @@ function refresh_target(ip, dport, want, used) {
 		log(sprintf('game port %s:%d went quiet after answering, pausing handshake probes', ip, dport));
 		return t;
 	}
-	let limit = !qos ? handshake_limit(summary) : null;
+	let batch_early_frozen = !qos && !length(fresh) && summary.early_frozen >= 2 &&
+		frozen + summary.early_frozen == length(summary.attempted);
+	let limit = !qos ? (handshake_limit(summary) ?? handshake_limit_track(t, summary)) : null;
 	if (limit != null) {
-		game_probe_off_until = time() + LIMIT_HOLDOFF;
+		if (length(summary.attempted) >= 6 || !fake_on())
+			game_probe_off_until = time() + LIMIT_HOLDOFF;
 		t.mode = fake_on() ? 'blind' : 'qos';
+		t.same_count_val = t.same_count_hits = 0;
 		log(sprintf('handshake probes to %s:%d all stopped at %d replies, %s for %d min',
 			ip, dport, limit, fake_on() ? 'untested ports' : 'using qos echo', LIMIT_HOLDOFF / 60));
 		return refresh_target(ip, dport, want, used);
@@ -554,9 +563,10 @@ function refresh_target(ip, dport, want, used) {
 	}
 
 	// when no port passed two rounds running, check adjacent TTLs (DPI reach can shift over an evening)
-	if (!qos && !length(fresh) && fake_on() && (frozen > 0 || all_silent) && ++t.bad_rounds >= 2) {
+	if (!qos && !length(fresh) && fake_on() && (frozen > 0 || batch_early_frozen || all_silent) && ++t.bad_rounds >= 2) {
 		if (search_ttl(ip, dport, t, all_silent, used)) {
 			t.bad_rounds = 0;
+			t.same_count_val = t.same_count_hits = 0;
 			return t;
 		}
 	}

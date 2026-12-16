@@ -2,12 +2,13 @@ import { echo_count, echo_last, echo_cutoff, ECHO_PKTS } from './fnport-echo.uc'
 
 export const PROBE_PASS = 26;
 export const FROZEN_MIN = 20;
+export const EARLY_FROZEN_MIN = 8;
 const FLOW_WATCH_MS = 2000;
 const MAX_SAMPLE_GAP_MS = 5000;
 
 export function summarize_probes(ports, replies, qos) {
 	let summary = {
-		attempted: [], passing: [], frozen: 0, limited: 0, silent: 0,
+		attempted: [], passing: [], frozen: 0, early_frozen: 0, limited: 0, silent: 0,
 		socket_errors: 0, counts: {}, cutoff: 0, prefer_beyond: false
 	};
 	if (qos) {
@@ -35,8 +36,11 @@ export function summarize_probes(ports, replies, qos) {
 			summary.limited++;
 		else if (got >= FROZEN_MIN || (summary.cutoff > 0 && got == summary.cutoff && last == got))
 			summary.frozen++;
-		else
+		else {
 			summary.limited++;
+			if (!qos && got >= EARLY_FROZEN_MIN)
+				summary.early_frozen++;
+		}
 	}
 	return summary;
 };
@@ -46,6 +50,25 @@ export function handshake_limit(summary) {
 	let counts = keys(summary.counts);
 	return length(summary.attempted) >= 6 && summary.frozen == length(summary.attempted) &&
 		length(counts) == 1 ? +counts[0] : null;
+};
+
+// Accumulate identical frozen reply counts across consecutive rounds (default batch is 2).
+export function handshake_limit_track(target, summary) {
+	let counts = keys(summary.counts);
+	if (length(summary.attempted) > 0 && !length(summary.passing) &&
+		summary.frozen == length(summary.attempted) && length(counts) == 1) {
+		let val = +counts[0];
+		if (target.same_count_val == val)
+			target.same_count_hits += length(summary.attempted);
+		else {
+			target.same_count_val = val;
+			target.same_count_hits = length(summary.attempted);
+		}
+		return target.same_count_hits >= 6 ? val : null;
+	}
+	target.same_count_val = 0;
+	target.same_count_hits = 0;
+	return null;
 };
 
 const PORT_RANK = { game: 1, qos: 2, untested: 3 };

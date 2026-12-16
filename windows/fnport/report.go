@@ -112,6 +112,9 @@ func (c *controller) report(r *checkResult) string {
 	if s.Connection.Enabled && s.Connection.EpicIslands {
 		line("Творческие карты", "острова и подбор сначала через подключение")
 	}
+	if s.Connection.gameUDPEnabled() {
+		line("Игровой трафик через VPN", "включён ("+vpn.ProtocolLabel(s.Connection.Protocol)+")")
+	}
 	phase, status := "в настройках", "выключен"
 	st, why := c.state()
 	switch {
