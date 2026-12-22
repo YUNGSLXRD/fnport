@@ -24,7 +24,17 @@ import (
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
 
+var embeddedWintun []byte
+
 func main() {
+	// Check the packaged executable without opening a window, creating an
+	// adapter, reading user settings or contacting any remote services.
+	if len(os.Args) == 2 && os.Args[1] == "--check-wintun" {
+		if err := wnet.PrepareWintun(embeddedWintun); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	// a second start shows the window of the first one
 	if otherInstance() {
 		return
@@ -49,9 +59,9 @@ func main() {
 		// the manifest asks for administrator rights; without them the adapter cannot be made
 		logf("нет прав администратора: включить fnport не получится")
 	}
-	wintunCheck = wnet.WintunMissing
-	if p := wnet.WintunMissing(); p != "" {
-		logf("%s", p)
+	if err := wnet.PrepareWintun(embeddedWintun); err != nil {
+		wintunCheck = err.Error
+		logf("%v", err)
 	}
 	// pings to the beacons leave by the physical interface even while the adapter is up
 	info, _ := usePhysical(set.Adapter)
@@ -60,8 +70,14 @@ func main() {
 	ctl.iface = info
 	g := &gui{ctl: ctl}
 	g.check.tunnel = ctl.warpTunnel
-	t := &tray{onOpen: g.show, onToggle: ctl.toggle, onQuit: g.quitApp, accent: icon.Gray, tip: "fnport: выключен",
+	t := &tray{onOpen: g.show, onQuit: g.quitApp, accent: icon.Gray, tip: "fnport: выключен",
 		isOn: func() bool { st, _ := ctl.state(); return st == stateOn }}
+	t.onToggle = func() {
+		ctl.toggle()
+		if st, why := ctl.state(); st == stateOff && why != "" {
+			t.balloon("Не включилось", why)
+		}
+	}
 	g.tray = t
 	go t.run()
 	// the tray icon's colour follows the state

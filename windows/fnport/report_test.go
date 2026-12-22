@@ -9,8 +9,8 @@ import (
 )
 
 func TestReportHidesAddresses(t *testing.T) {
-	if got := maskAddresses("игра 18.157.38.117:15036 (у игры порт 60325) с 192.168.1.137 и 5.6.7.8"); got !=
-		"игра aws-frankfurt:15036 (у игры порт 60325) с x.x.x.x и x.x.x.x" {
+	if got := maskAddresses("игра 18.157.38.117:15036 (у игры порт 60325) с 192.168.1.137 и 5.6.7.8, [fd00::7%eth0]:443"); got !=
+		"игра [AWS · eu-central-1]:15036 (у игры порт 60325) с x.x.x.x и x.x.x.x, [x:x]:443" {
 		t.Fatal(got)
 	}
 	logf("соединение 13.41.10.112:9082 с порта 44270 замёрзло (ушло 64, пришло 25), ПК 192.168.1.137")
@@ -24,7 +24,7 @@ func TestReportHidesAddresses(t *testing.T) {
 		Scans: []fakeScan{{Fake: "quic_initial_vk_com.bin", Steps: []ttlReplies{{3, []int{30, 25, 25, 30}}}}}, Settings: defaultSettings()}, defaultSettings())
 	rep := c.report(r)
 	for _, want := range []string{"**Роутер сохраняет порт**: да", "Франкфурт 25, 25", "проба 1 — только первые 25", "Лондон 12, 25", "медленный повтор 30, 30", "медленный повтор нет измерения", "TTL 3: 30, 25, 25, 30", "TTL 4 (две полные серии)",
-		"aws-london:9082", "ПК x.x.x.x"} {
+		"[AWS · eu-west-2]:9082", "ПК x.x.x.x"} {
 		if !strings.Contains(rep, want) {
 			t.Errorf("no %q in\n%s", want, rep)
 		}
@@ -70,7 +70,7 @@ func TestReportSeparatesGameFlowsFromChecks(t *testing.T) {
 	rep = c.report(r)
 	if !strings.Contains(rep, "управление, порт сервера 15038, отправок 68, ответов 0, смен порта 2") ||
 		!strings.Contains(rep, "матч, порт сервера 9038, отправок 71, ответов 2") ||
-		strings.Contains(rep, "192.0.2.12") || strings.Contains(rep, "пока не увидел игровых соединений") {
+		!strings.Contains(rep, "Регион неизвестен") || strings.Contains(rep, "192.0.2.12") || strings.Contains(rep, "пока не увидел игровых соединений") {
 		t.Fatal("missing or unmasked game flows")
 	}
 }

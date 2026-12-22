@@ -1,36 +1,81 @@
 package wnet
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestWintunProblem(t *testing.T) {
-	dir := t.TempDir()
-	if p := WintunProblem(dir); !strings.Contains(p, "нет wintun.dll") || !strings.Contains(p, "не из архива") {
-		t.Errorf("missing: %q", p)
+func TestWintunErrorOmitsInstallPath(t *testing.T) {
+	err := wintunFileError(&os.PathError{Op: "open", Path: "ExampleUser/wintun.dll", Err: os.ErrPermission})
+	if !errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "ExampleUser") {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	// an antivirus may leave the file empty
-	dll := filepath.Join(dir, "wintun.dll")
-	if err := os.WriteFile(dll, nil, 0o644); err != nil {
+}
+
+func TestVerifyWintun(t *testing.T) {
+	payload := []byte("known Wintun test payload")
+	want := fmt.Sprintf("%x", sha256.Sum256(payload))
+	for _, tc := range []struct {
+		name string
+		data []byte
+		why  string
+	}{
+		{"original", payload, ""},
+		{"empty", nil, "пуст"},
+		{"changed", []byte("foreign DLL"), "SHA-256"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "wintun.dll")
+			if err := os.WriteFile(path, tc.data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			err = verifyWintun(f, want)
+			if tc.why == "" && err != nil || tc.why != "" && (err == nil || !strings.Contains(err.Error(), tc.why)) {
+				t.Fatalf("want %q, got %v", tc.why, err)
+			}
+		})
+	}
+}
+
+func TestExtractWintun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wintun.dll")
+	payload := []byte("known Wintun test payload")
+	want := fmt.Sprintf("%x", sha256.Sum256(payload))
+	if err := extractWintun(path, []byte("damaged payload"), want, os.Link); err == nil {
+		t.Fatal("extracted a payload with the wrong SHA-256")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("bad payload left a file: %v", err)
+	}
+
+	blocked := func(_, _ string) error { return os.ErrPermission }
+	if err := extractWintun(path, payload, want, blocked); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("want permission error, got %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 0 {
+		t.Fatalf("failed extraction left files: %v, %v", entries, err)
+	}
+
+	if err := extractWintun(path, payload, want, os.Link); err != nil {
 		t.Fatal(err)
 	}
-	if p := WintunProblem(dir); !strings.Contains(p, "нет wintun.dll") {
-		t.Errorf("empty: %q", p)
-	}
-	if err := os.WriteFile(dll, []byte("MZ"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("existing DLL"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if p := WintunProblem(dir); p != "" {
-		t.Errorf("present: %q", p)
+	if err := extractWintun(path, payload, want, os.Link); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("want destination exists, got %v", err)
 	}
-	if e := wintunErr(errors.New("Error loading wintun.dll DLL: Access is denied.")); !strings.Contains(e.Error(), "антивирус") {
-		t.Errorf("load error: %v", e)
-	}
-	if e := wintunErr(errors.New("Error creating interface: Access is denied.")); strings.Contains(e.Error(), "антивирус") {
-		t.Errorf("other error: %v", e)
+	if got, err := os.ReadFile(path); err != nil || string(got) != "existing DLL" {
+		t.Fatalf("existing DLL was modified: %q, %v", got, err)
 	}
 }

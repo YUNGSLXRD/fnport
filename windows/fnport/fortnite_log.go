@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -15,22 +17,55 @@ const (
 	fortniteWindow   = 30 * time.Minute
 )
 
-// Only the report button reads this file. Read a bounded snapshot, even if
-// Fortnite keeps appending to the log while the report is being prepared.
-// If the player already restarted Fortnite before copying the report, fall back
-// to the newest recent backup log in the same folder.
-func recentFortniteAttempts(now time.Time) []fortniteAttempt {
+// Copy uses only the first log with recent activity. Always identify
+// backup data so an older attempt isn't mistaken for a new one.
+func recentFortniteLog(now time.Time) (attempts []fortniteAttempt, note string) {
+	visitFortniteLogs(now, func(index int, log *fortniteLog) bool {
+		if index == 0 {
+			note = log.note
+		}
+		if len(log.attempts) == 0 {
+			return false
+		}
+		if index != 0 {
+			note += " Показаны события из резервного журнала."
+		}
+		attempts = log.attempts
+		return true
+	})
+	return attempts, note
+}
+
+func inspectFortniteLog(data []byte, err error, now time.Time) *fortniteLog {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return &fortniteLog{note: "Журнал не найден."}
+	case err != nil:
+		return &fortniteLog{note: "Не удалось прочитать журнал."}
+	case len(data) == 0:
+		return &fortniteLog{note: "Журнал пуст."}
+	}
+	return analyzeFortniteLog(data, now)
+}
+
+// Index 0 is the active file. Only a fixed numeric label leaves the reader.
+func visitFortniteLogs(now time.Time, visit func(int, *fortniteLog) bool) {
 	root := os.Getenv("LOCALAPPDATA")
 	if root == "" {
-		return nil
+		visit(0, inspectFortniteLog(nil, os.ErrNotExist, now))
+		return
 	}
 	dir := filepath.Join(root, "FortniteGame", "Saved", "Logs")
-	if got := readFortniteLogFile(filepath.Join(dir, "FortniteGame.log"), now); len(got) > 0 {
-		return got
+	read := func(index int, name string) bool {
+		data, err := readFortniteLogTail(filepath.Join(dir, name))
+		return visit(index, inspectFortniteLog(data, err, now))
+	}
+	if read(0, "FortniteGame.log") {
+		return
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil
+		return
 	}
 	type backup struct {
 		name string
@@ -52,38 +87,42 @@ func recentFortniteAttempts(now time.Time) []fortniteAttempt {
 		}
 		backups = append(backups, backup{name: name, mod: info.ModTime()})
 	}
-	for i := 0; i < len(backups); i++ {
-		for j := i + 1; j < len(backups); j++ {
-			if backups[j].mod.After(backups[i].mod) {
-				backups[i], backups[j] = backups[j], backups[i]
-			}
-		}
-	}
+	slices.SortStableFunc(backups, func(a, b backup) int { return b.mod.Compare(a.mod) })
 	for i := 0; i < len(backups) && i < 2; i++ {
-		if got := readFortniteLogFile(filepath.Join(dir, backups[i].name), now); len(got) > 0 {
-			return got
+		if read(i+1, backups[i].name) {
+			return
 		}
 	}
-	return nil
 }
 
-func readFortniteLogFile(path string, now time.Time) []fortniteAttempt {
+func readFortniteLogTail(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
 	f, err := openFortniteLog(path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-		return nil
+	info, err = f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
+	if info.Size() == 0 {
+		return nil, nil
 	}
 	buf := make([]byte, min(info.Size(), fortniteLogLimit))
-	offset := info.Size() - int64(len(buf))
-	if _, err := f.ReadAt(buf, offset); err != nil {
-		return nil
+	if _, err = f.ReadAt(buf, info.Size()-int64(len(buf))); err != nil {
+		return nil, err
 	}
-	// A partial first entry is ignored unless it has a full timestamp and category.
-	return parseFortniteAttempts(buf, now)
+	return buf, nil
 }
 
 // No text supplied by the game (names, IDs, URLs, tokens) goes into a report.
@@ -119,11 +158,16 @@ type fortniteAttempt struct {
 	peers                                   []netip.AddrPort // temporary, never rendered verbatim
 	morePeers                               bool
 	failed                                  string // localized label only
+	lastEvent                               string // fixed label for an event without a flow summary
+	findSkipped, findOK                     bool
 	elapsed                                 time.Duration
 	timedOut, joinSkipped, joinOK, travelOK bool
 }
 
 func (a fortniteAttempt) description() string {
+	if a.lastEvent != "" {
+		return a.lastEvent + ". Итоговой сводки нет."
+	}
 	if a.failed == "" {
 		if a.travelOK {
 			return "Этап перехода в игру завершён."
@@ -156,11 +200,15 @@ func fortniteTime(line []byte) time.Time {
 	return t
 }
 
-func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
+// Parse the summary and the event timeline together. Only complete
+// summaries carry a reliable interval for matching routes and game peers.
+func analyzeFortniteLog(data []byte, now time.Time) *fortniteLog {
+	log := new(fortniteLog)
+	cutoff, limit := now.Add(-fortniteWindow), now.Add(5*time.Second)
+	var pending fortnitePending
 	var attempts []fortniteAttempt
 	var sources []fortniteAttemptLog
 	var entry []byte
-	var timeout time.Time
 	var current fortniteAttempt
 	var source fortniteAttemptLog
 	var nearTimeout, firstRow bool
@@ -172,6 +220,8 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 				attempts = attempts[1:]
 				sources = sources[1:]
 			}
+			// An empty or half-written summary must not erase the last event.
+			pending.tail = nil
 			attempts = append(attempts, current)
 			sources = append(sources, source)
 		}
@@ -184,23 +234,25 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 		line := bytes.TrimSpace(raw)
 		if bytes.HasPrefix(line, []byte("Log file open,")) || bytes.HasPrefix(line, []byte("Log file closed,")) {
 			finish()
-			entry, timeout, lastSummary = nil, time.Time{}, time.Time{}
+			entry, lastSummary = nil, time.Time{}
+			pending.resetSession()
 			lastSummaryLine = lineNumber
 			continue
 		}
 		if len(line) > 24 && line[0] == '[' && line[24] == ']' {
 			finish()
 			entry, entryLine = line, lineNumber
-			if bytes.Contains(line, []byte("LogMatchmakingServiceClient:")) &&
-				(bytes.Contains(line, []byte("HandleError")) || bytes.Contains(line, []byte("HandleWebSocketMessage"))) &&
-				bytes.Contains(line, []byte("match.matchmaking_time_limit_exceeded.405")) {
-				timeout = fortniteTime(line)
+			at := fortniteTime(line)
+			if at.After(log.newest) {
+				log.newest = at
+			}
+			if !at.IsZero() && at.After(lastSummary) && !at.Before(cutoff) && !at.After(limit) {
+				pending.observe(line, at.In(now.Location()), log)
 			}
 		}
 		if bytes.HasSuffix(line, []byte("Matchmaking Flow Summary:")) {
 			finish()
 			if !bytes.Contains(entry, []byte("]MatchmakingLog:")) {
-				timeout = time.Time{}
 				continue
 			}
 			at := fortniteTime(entry)
@@ -208,9 +260,10 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 			source = fortniteAttemptLog{previousAt: previous, previousLine: lastSummaryLine, summaryLine: entryLine}
 			lastSummaryLine = entryLine
 			firstRow = true
-			nearTimeout = !timeout.IsZero() && !at.Before(timeout) && at.Sub(timeout) < 5*time.Second
-			entry, timeout = nil, time.Time{}
-			if !at.IsZero() && !at.Before(now.Add(-fortniteWindow)) && !at.After(now.Add(5*time.Second)) {
+			nearTimeout = !pending.timeout.IsZero() && !at.Before(pending.timeout) && at.Sub(pending.timeout) < 5*time.Second
+			entry = nil
+			pending.resetSession()
+			if !at.IsZero() && !at.Before(cutoff) && !at.After(limit) {
 				current.at = at.In(now.Location())
 			}
 			continue
@@ -253,11 +306,16 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 				current.timedOut = nearTimeout && name == "Call Matchmaking Service"
 			}
 		case "NotExecuted:":
+			if name == "Find Session" {
+				current.findSkipped = true
+			}
 			if name == "Join Session" {
 				current.joinSkipped = true
 			}
 		case "Success:":
 			switch name {
+			case "Find Session":
+				current.findOK = true
 			case "Join Session":
 				current.joinOK = true
 			case "Travel To Session":
@@ -267,54 +325,24 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 	}
 	finish()
 	collectFortniteDetails(data, attempts, sources)
-	if len(attempts) == 0 {
-		attempts = parseStandaloneFortniteErrors(data, now)
+	log.summaries = attempts
+	log.attempts = append(attempts, pending.tail...)
+	if n := len(log.attempts); n > 2 {
+		log.attempts = log.attempts[n-2:]
 	}
-	return attempts
-}
-
-// Fallback when the game closed or aborted before writing Matchmaking Flow Summary:
-// still report fixed localized labels for standalone matchmaking timeouts or island
-// download failures within fortniteWindow, without copying any raw game text.
-func parseStandaloneFortniteErrors(data []byte, now time.Time) []fortniteAttempt {
-	var attempts []fortniteAttempt
-	add := func(a fortniteAttempt) {
-		if len(attempts) == 2 {
-			attempts = attempts[1:]
-		}
-		attempts = append(attempts, a)
-	}
-	for raw := range bytes.Lines(data) {
-		line := bytes.TrimSpace(raw)
-		if len(line) < 32 || line[0] != '[' || line[25] != '[' {
-			continue
-		}
-		at := fortniteTime(line)
-		if at.IsZero() || at.Before(now.Add(-fortniteWindow)) || at.After(now.Add(5*time.Second)) {
-			continue
-		}
-		_, rest, ok := bytes.Cut(line[26:], []byte("]"))
-		if !ok {
-			continue
-		}
-		category, body, _ := bytes.Cut(rest, []byte(":"))
-		switch string(category) {
-		case "LogMatchmakingServiceClient":
-			if (bytes.Contains(body, []byte("HandleError")) || bytes.Contains(body, []byte("HandleWebSocketMessage"))) &&
-				bytes.Contains(body, []byte("match.matchmaking_time_limit_exceeded.405")) {
-				add(fortniteAttempt{at: at.In(now.Location()), failed: fortniteStages["Call Matchmaking Service"], timedOut: true})
-			}
-		case "LogFortIslandDownloadManager":
-			if match := fortniteDownload.FindSubmatch(fortniteLogMessage(body)); match != nil && bytes.Equal(match[2], []byte("failed")) {
-				add(fortniteAttempt{
-					at:     at.In(now.Location()),
-					failed: fortniteStages["Download Content"],
-					entry:  fortniteEntry{download: fortniteDownloadFailed},
-				})
-			}
+	if len(log.attempts) == 0 {
+		switch {
+		case log.newest.IsZero():
+			log.note = "Формат записей не распознан."
+		case log.newest.Before(cutoff):
+			log.note = "Последняя запись старше 30 минут."
+		case log.newest.After(limit):
+			log.note = "Время журнала опережает системные часы."
+		default:
+			log.note = "За последние 30 минут события входа не найдены."
 		}
 	}
-	return attempts
+	return log
 }
 
 // Use the existing second scan for both the attempt's endpoints and entry events.

@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/awgnet"
-	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -154,7 +153,8 @@ func TestWarpWholePath(t *testing.T) {
 }
 
 func TestFortniteIslandTunnelPath(t *testing.T) {
-	testWarpWholePath(t, vpn.IslandWarmup())
+	cs := connectionSettings{Enabled: true, Protocol: "warp", EpicIslands: true}
+	testWarpWholePath(t, cs.islandWarmup())
 }
 
 func testWarpWholePath(t *testing.T, islands []string) {

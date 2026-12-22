@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/YUNGSLXRD/fnport/windows/internal/geo"
 	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
 	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 )
@@ -134,7 +135,11 @@ func (s fortniteSnapshot) compare(a fortniteAttempt, dst netip.AddrPort) string 
 		reasons = append(reasons, "адрес вне сетей игровой обработки")
 	}
 	if len(reasons) == 0 {
-		reasons = append(reasons, "адрес и порт подходят под игровые правила")
+		if s.cfg.captureAll {
+			reasons = append(reasons, "порт входит в игровые диапазоны, включён перехват для выбранных приложений")
+		} else {
+			reasons = append(reasons, "адрес и порт подходят под игровые правила")
+		}
 	}
 	return result + ", " + strings.Join(reasons, ", ")
 }
@@ -147,7 +152,7 @@ func (s fortniteSnapshot) writeComparison(b *strings.Builder, a fortniteAttempt)
 		b.WriteString("В журнале игры за эту попытку нет распознанной пары IP и порта сервера.\n")
 	default:
 		for i, dst := range a.peers {
-			fmt.Fprintf(b, "- Сервер %d, порт %d — %s.\n", i+1, dst.Port(), s.compare(a, dst))
+			fmt.Fprintf(b, "- Сервер %d, порт %d — %s. %s.\n", i+1, dst.Port(), s.compare(a, dst), geo.CloudOf(dst.Addr()).Label())
 		}
 		if a.morePeers {
 			fmt.Fprintf(b, "- Показаны первые %d адресов с портами.\n", fortnitePeerLimit)

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -209,8 +210,6 @@ func TestFortniteIslandMode(t *testing.T) {
 	for _, name := range []string{
 		"",
 		"192.0.2.3",
-		"mcp-gc.live.fngw.ol.epicgames.com",
-		"fngw-mcp-gc-livefn.ol.epicgames.com",
 		"modules-cdn.eac-prod.on.epicgames.com",
 		"accounts.epicgames.com",
 		"ping-eu.ds.on.epicgames.com",
@@ -244,9 +243,9 @@ func TestFortniteIslandMode(t *testing.T) {
 
 func TestFortniteCreativeServiceLabelsAndNoWarpBadDrop(t *testing.T) {
 	for host, want := range map[string]string{
-		"cdn-0001.qstv.on.epicgames.com":                       fortniteCDN,
-		"fortnite-storage-live.s3.amazonaws.com":               fortniteCDN,
-		"cosmo.fdeb.live.use1a.on.epicgames.com":               fortniteContent,
+		"cdn-0001.qstv.on.epicgames.com":                            fortniteCDN,
+		"fortnite-storage-live.s3.amazonaws.com":                    fortniteCDN,
+		"cosmo.fdeb.live.use1a.on.epicgames.com":                    fortniteContent,
 		"data-asset-directory-public-service-prod.ol.epicgames.com": fortniteContent,
 	} {
 		if got := fortniteService(host); got != want {
@@ -262,13 +261,79 @@ func TestFortniteCreativeServiceLabelsAndNoWarpBadDrop(t *testing.T) {
 	if !tr.warpBadRecently(vpn.IslandContent) {
 		t.Fatal("markWarpBad did not record entry")
 	}
-	// Mirrors tcpRelay.acceptSplit logic: preferIsland keeps listed/viaTunnel true even if warpBad was recorded.
-	preferIsland := cs.preferIslandTunnel(vpn.IslandContent)
-	listed := preferIsland || tr.warpName(vpn.IslandContent)
-	if listed && !preferIsland && tr.warpBadRecently(vpn.IslandContent) {
-		listed = false
+	if tr.epicRouteFor(vpn.IslandContent, cs.preferIslandTunnel(vpn.IslandContent), false) != epicTunnel {
+		t.Fatal("island host dropped by cooldown despite island preference")
 	}
-	if !listed || !preferIsland {
-		t.Fatal("island host dropped by warpBadRecently despite preferIsland")
+}
+
+func TestFortniteMCPPolicy(t *testing.T) {
+	cs := connectionSettings{Enabled: true, EpicIslands: true, Protocol: "warp"}
+	for _, host := range []string{"mcp-gc.live.fngw.ol.epicgames.com", "fngw-mcp-gc-livefn.ol.epicgames.com"} {
+		for _, general := range []bool{false, true} {
+			cs.Epic = general
+			b := newWinDNSBroker(&connectionRouter{settings: cs}, nil, nil)
+			if !cs.preferMCPWarp(strings.ToUpper(host)+".") || cs.preferIslandTunnel(host) || b.service(host) != "epic" || !slices.Contains(cs.islandWarmup(), host) || fortniteService(host) != "общий шлюз MCP" {
+				t.Errorf("wrong gateway preference for %s (general Epic %v)", host, general)
+			}
+		}
+		for _, off := range []connectionSettings{
+			{Enabled: true, EpicIslands: false, Protocol: "warp"},
+			{Enabled: false, EpicIslands: true, Protocol: "warp"},
+			{Enabled: true, EpicIslands: true, Protocol: "vless"},
+			{Enabled: true, EpicIslands: true, Protocol: "wireguard"},
+		} {
+			b := newWinDNSBroker(&connectionRouter{settings: off}, nil, nil)
+			if off.preferMCPWarp(host) || b.service(host) != "" || slices.Contains(off.islandWarmup(), host) {
+				t.Errorf("unexpected preference for %s", host)
+			}
+		}
+		for _, other := range []string{"", "x." + host, host + ".invalid", "accounts.epicgames.com", "ping-eu.ds.on.epicgames.com", vpn.IslandContent} {
+			if cs.preferMCPWarp(other) {
+				t.Errorf("overbroad MCP rule for %s", other)
+			}
+		}
+	}
+}
+func TestFortniteMCPFallback(t *testing.T) {
+	for i, host := range fortniteMCPHosts {
+		tr := &tcpRelay{}
+		if tr.epicRouteFor(host, false, false) != epicAuto || tr.epicRouteFor(host, false, true) != epicTunnel {
+			t.Fatal("MCP preference changed the general default")
+		}
+		tr.markWarpBad(host, "test")
+		for _, always := range []bool{false, true} {
+			tr.always.Store(always)
+			if tr.epicRouteFor(host, false, true) != epicDirect || tr.epicRouteFor(fortniteMCPHosts[1-i], false, true) != epicTunnel {
+				t.Fatal("cooldown must affect only this name")
+			}
+		}
+		tr.always.Store(false)
+		tr.warpBad.Store(host, time.Now().Add(-10*time.Minute))
+		if tr.epicRouteFor(host, false, true) != epicTunnel {
+			t.Fatal("the gateway did not return to WARP")
+		}
+	}
+}
+func TestFortniteMCPStall(t *testing.T) {
+	old := time.Now().Add(-12 * time.Second)
+	c := &countConn{wrote: old}
+	if cut, _ := c.tunnelStall(true); !cut {
+		t.Fatal("no reply to MCP handshake")
+	}
+	if cut, _ := c.tunnelStall(false); cut {
+		t.Fatal("changed policy for unrelated service")
+	}
+	c.n.Store(6)
+	c.last = old.Add(-time.Second)
+	if cut, waiting := c.tunnelStall(true); cut || !waiting {
+		t.Fatal("healthy connection waiting for a later response must stay open")
+	}
+	c.left = 2
+	if cut, _ := c.tunnelStall(true); !cut {
+		t.Fatal("incomplete TLS record was missed")
+	}
+	c.last = time.Now()
+	if cut, _ := c.tunnelStall(true); cut {
+		t.Fatal("active record was interrupted")
 	}
 }

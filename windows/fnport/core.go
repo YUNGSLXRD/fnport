@@ -117,7 +117,7 @@ const historyKeep = 60
 func newController(s settings) *controller { return &controller{set: s} }
 
 // wintunCheck: why the adapter cannot be made, shown on the main page before the switch is
-// pressed ("" when it can; main_windows.go looks next to the program)
+// pressed ("" when the verified DLL is ready).
 var wintunCheck = func() string { return "" }
 
 func (c *controller) settings() settings {
@@ -245,6 +245,11 @@ func (c *controller) vpnWarning() string {
 // startFromCheck applies only the recommendation's fake fields: the rest of the settings may
 // have changed since the check. start is a no-op when already on, so this never toggles it off.
 func (c *controller) startFromCheck(rec *settings) error {
+	if st, _ := c.state(); st == stateOff {
+		if p := wintunCheck(); p != "" {
+			return errorf("%s", p)
+		}
+	}
 	if rec != nil {
 		if err := c.update(func(s *settings) error { s.Fake, s.FakeTTL = rec.Fake, rec.FakeTTL; return nil }); err != nil {
 			return err
@@ -278,6 +283,10 @@ func (c *controller) start() {
 		c.st, c.err = stateOff, err.Error()
 		c.mu.Unlock()
 		changes.Add(1)
+	}
+	if p := wintunCheck(); p != "" {
+		fail(errorf("%s", p))
+		return
 	}
 	set := c.settings()
 	migrateLegacyWarp(&set)

@@ -43,8 +43,8 @@ func TestPreview(t *testing.T) {
 			Started: now.Add(-ago), Last: now, Active: active, Frozen: frozen, Remaps: remaps,
 			Match: netip.MustParseAddrPort(srv).Port() < 10000})
 	}
-	add("18.157.38.117:15036", 42844, 1204, 1187, 14*time.Minute, false, false, 0)
-	add("18.157.38.117:9036", 25403, 41522, 88310, 13*time.Minute, false, false, 0)
+	add("34.0.224.1:15036", 42844, 1204, 1187, 14*time.Minute, false, false, 0)
+	add("34.0.224.1:9036", 25403, 41522, 88310, 13*time.Minute, false, false, 0)
 	add("18.156.212.171:15106", 36036, 980, 975, 9*time.Minute, false, false, 0)
 	add("18.156.212.171:9106", 43648, 35210, 71988, 8*time.Minute, false, false, 1)
 	add("13.41.10.112:15082", 23702, 312, 310, 3*time.Minute, true, false, 0)
@@ -59,8 +59,8 @@ func TestPreview(t *testing.T) {
 		"fnport для Windows dev запущен",
 		"интернет идёт через «Ethernet» (Realtek Gaming 2.5GbE Family Controller)",
 		"включено: адаптер «fnport», маршруты на AWS в Европе; фейк quic_initial_vk_com.bin, TTL 5",
-		"проверка 18.157.38.117:15036 через игровой порт: годных 1, замёрзло 1, без ответа 0 (1330 мс)",
-		"игра 18.157.38.117:15036 (у игры порт 60325) -> порт 42844, порт проверен за 3993 мс",
+		"проверка 34.0.224.1:15036 через игровой порт: годных 1, замёрзло 1, без ответа 0 (1330 мс)",
+		"игра 34.0.224.1:15036 (у игры порт 60325) -> порт 42844, порт проверен за 3993 мс",
 		"соединение 18.156.212.171:9106 с порта 51101 замёрзло (ушло 64, пришло 25)",
 		"соединение 18.156.212.171:9106 переведено на порт 43648 (попытка 1)",
 	} {
@@ -114,7 +114,7 @@ func TestPreview(t *testing.T) {
 		}
 		if tc.name == "main-no-wintun" {
 			wintunCheck = func() string {
-				return "Рядом с fnport.exe нет wintun.dll: распакуйте архив целиком в обычную папку и проверьте карантин антивируса."
+				return "SHA-256 файла wintun.dll не совпадает. Уберите файл из папки и перезапустите fnport."
 			}
 		}
 		ping.list = []beacon{

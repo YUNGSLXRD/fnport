@@ -1223,7 +1223,7 @@ func (v *view) connectionsBody(gtx C) D {
 				layout.Rigid(v.divider),
 				vspace(10),
 				layout.Rigid(func(gtx C) D {
-					return v.switchRow(gtx, &cv.islands, "Творческие карты", "Загрузка карт и подбор на острова через подключение. Сам матч идёт напрямую; если игра открыта, перезайдите.")
+					return v.switchRow(gtx, &cv.islands, "Творческие карты", "Загрузка островов и подбор через подключение. В WARP это затрагивает и общие сервисы профиля Epic. Перезапустите игру.")
 				}),
 				vspace(10),
 				layout.Rigid(v.divider),

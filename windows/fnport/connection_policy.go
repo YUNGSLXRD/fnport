@@ -39,7 +39,7 @@ func (s connectionSettings) selects(owner wnet.ProcessOwner, domain string) bool
 	if !s.Enabled {
 		return false
 	}
-	if s.preferIslandTunnel(domain) || (s.Epic && vpn.MatchEpic(domain, nil)) {
+	if s.preferIslandTunnel(domain) || s.preferMCPWarp(domain) || (s.Epic && vpn.MatchEpic(domain, nil)) {
 		return true
 	}
 	if s.Discord && (selectedProcess(owner.Name, []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"}) || vpn.MatchDomain(domain, vpn.DiscordDomains)) {

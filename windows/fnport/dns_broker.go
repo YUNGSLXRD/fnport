@@ -76,7 +76,7 @@ func (b *winDNSBroker) service(host string) string {
 		return ""
 	}
 	s := b.router.settings
-	if s.preferIslandTunnel(host) || (s.Epic && vpn.MatchEpic(host, nil)) {
+	if s.preferIslandTunnel(host) || s.preferMCPWarp(host) || (s.Epic && vpn.MatchEpic(host, nil)) {
 		return "epic"
 	}
 	if s.Discord && vpn.MatchDomain(host, vpn.DiscordDomains) {
@@ -371,7 +371,7 @@ func (b *winDNSBroker) refreshServiceRoutes(ctx context.Context, tunnelReady boo
 	if s.EpicIslands && tunnelReady {
 		// Prime cached launcher names independent of the general Epic setting.
 		// Other matchmaking regions are learned from the client's DNS queries.
-		resolveGroup("epic", vpn.IslandWarmup(), true)
+		resolveGroup("epic", s.islandWarmup(), true)
 	}
 	if s.Epic {
 		if n := resolveGroup("epic", vpn.EpicDomains, false); n > 0 && tunnelReady {

@@ -31,6 +31,34 @@ const (
 	fortniteContent = "Content Service"
 )
 
+// These are shared Epic gateways. Keep this preference local to Windows,
+// WARP and TLS by name. Do not select all their IPs for other transports.
+var fortniteMCPHosts = [...]string{
+	"mcp-gc.live.fngw.ol.epicgames.com",
+	"fngw-mcp-gc-livefn.ol.epicgames.com",
+}
+
+func fortniteMCP(name string) bool {
+	for _, host := range fortniteMCPHosts {
+		if strings.EqualFold(strings.TrimSuffix(name, "."), host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s connectionSettings) preferMCPWarp(name string) bool {
+	return s.Enabled && s.EpicIslands && s.Protocol == "warp" && fortniteMCP(name)
+}
+
+func (s connectionSettings) islandWarmup() []string {
+	hosts := vpn.IslandWarmup()
+	if s.Enabled && s.EpicIslands && s.Protocol == "warp" {
+		hosts = append(hosts, fortniteMCPHosts[:]...)
+	}
+	return hosts
+}
+
 func (s connectionSettings) preferIslandTunnel(name string) bool {
 	return s.Enabled && s.EpicIslands && vpn.MatchIsland(name)
 }
@@ -46,7 +74,8 @@ func fortniteService(name string) string {
 		return "Links"
 	case vpn.IslandDiscovery:
 		return "Discovery"
-	case "fngw-mcp-gc-livefn.ol.epicgames.com", "mcp-gc.live.fngw.ol.epicgames.com":
+	}
+	if fortniteMCP(host) {
 		return "общий шлюз MCP"
 	}
 	if vpn.IsIslandCDNHost(host) {

@@ -85,25 +85,36 @@ func (a *fortniteAttempt) observeIsland(source *fortniteAttemptLog, at time.Time
 	}
 }
 
-func (e *fortniteEntry) observeTicket(source *fortniteAttemptLog, body []byte) {
+type ticketEvent uint8
+
+const (
+	ticketUnrelated ticketEvent = iota
+	ticketRequested
+	ticketResponse
+	ticketQueued
+)
+
+func (e *fortniteEntry) observeTicket(source *fortniteAttemptLog, body []byte) ticketEvent {
 	body = fortniteLogMessage(body)
 	const request = "ObtainTicket - Sending ticket request"
 	switch {
 	case bytes.Equal(body, []byte(request)), bytes.HasPrefix(body, []byte(request+":")):
 		e.ticketHTTP, e.queued = 0, 0
 		source.awaitingTicket = true
+		return ticketRequested
 	case bytes.HasPrefix(body, []byte("ObtainTicket_HttpRequestComplete - Status:")):
 		status := bytes.TrimSpace(body[len("ObtainTicket_HttpRequestComplete - Status:"):])
 		if len(status) < 3 || (len(status) > 3 && status[3] != ' ' && status[3] != '\t') {
-			return
+			return ticketUnrelated
 		}
 		if code, err := strconv.Atoi(string(status[:3])); err == nil && code >= 100 && code <= 599 {
 			e.ticketHTTP = code
 			source.awaitingTicket = false
+			return ticketResponse
 		}
 	case bytes.HasPrefix(body, []byte("HandleWebSocketMessage - Received message:")):
 		if source.awaitingTicket || (e.ticketHTTP != 0 && (e.ticketHTTP < 200 || e.ticketHTTP >= 300)) {
-			return
+			return ticketUnrelated
 		}
 		var update struct {
 			Name    string `json:"name"`
@@ -118,8 +129,10 @@ func (e *fortniteEntry) observeTicket(source *fortniteAttemptLog, body []byte) {
 		}
 		if json.Unmarshal(message, &update) == nil && update.Name == "StatusUpdate" && update.Payload.State == "Queued" {
 			e.queued++
+			return ticketQueued
 		}
 	}
+	return ticketUnrelated
 }
 
 func (a fortniteAttempt) contentFrom() time.Time {

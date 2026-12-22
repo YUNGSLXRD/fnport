@@ -53,6 +53,9 @@ func TestQueuedGameFlowSendsBeforeUnrelatedProbesFinish(t *testing.T) {
 				t.Fatal("assignment did not finish")
 			}
 			info := f.info(true)
+			if q := info.Initial; q.wait < maxProbeQueueWait-100*time.Millisecond || q.packets != 1 || q.dropped != 0 {
+				t.Fatalf("bad initial queue snapshot: %+v", q)
+			}
 			if !info.NoGood || info.Port == 0 || e.stat.snapshot().Tested != 0 {
 				t.Fatalf("untested fallback misreported: %+v", info)
 			}

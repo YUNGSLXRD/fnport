@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
 	"github.com/YUNGSLXRD/fnport/windows/internal/geo"
@@ -13,8 +14,7 @@ import (
 )
 
 // The report for a GitHub issue, as the router's ISP check makes it: the check's results, the
-// settings and the counters, and the recent log with every address replaced by its AWS city
-// or x.x.x.x. Nothing in it points at the user's network.
+// settings and the counters, and the recent log with addresses masked.
 
 const issueURL = "https://github.com/YUNGSLXRD/fnport/issues/new?template=provider-report.yml&setup=%D0%9F%D1%80%D0%BE%D0%B3%D1%80%D0%B0%D0%BC%D0%BC%D0%B0%20fnport%20%D0%B4%D0%BB%D1%8F%20Windows"
 
@@ -23,15 +23,26 @@ var winVersion = func() string { return "" }
 
 var ipRe = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
 
-// maskAddresses: servers become aws-frankfurt and the like, every other address x.x.x.x
+var ipv6Candidate = regexp.MustCompile(`[0-9A-Fa-f:.]+(?:%[0-9A-Za-z_.-]+)?`)
+
 func maskAddresses(line string) string {
+	line = ipv6Candidate.ReplaceAllStringFunc(line, func(s string) string {
+		if !strings.Contains(s, ":") {
+			return s
+		}
+		candidate := strings.TrimRight(s, ".")
+		if a, err := netip.ParseAddr(candidate); err == nil && a.Is6() {
+			return "x:x" + s[len(candidate):]
+		}
+		return s
+	})
 	return ipRe.ReplaceAllStringFunc(line, func(s string) string {
 		a, err := netip.ParseAddr(s)
 		if err != nil {
 			return "x.x.x.x"
 		}
-		if c := geo.City(a); c != "eu" {
-			return "aws-" + c
+		if r := geo.CloudOf(a); r.Provider != "" {
+			return "[" + r.Label() + "]"
 		}
 		return "x.x.x.x"
 	})
@@ -127,27 +138,7 @@ func (c *controller) report(r *checkResult) string {
 	}
 	line("fnport при копировании отчёта", status)
 	line("Фейк и TTL сейчас ("+phase+")", c.fakeLabel())
-	t := c.totals()
-	line("За этот запуск", fmt.Sprintf("%d соединений игры, %d без годного порта, %d замёрзло, %d переведено на новый порт, "+
-		"%d из %d проверенных портов прошли", t.GameFlows, t.NoGood, t.Frozen, t.Remaps, t.Good, t.Tested))
-
-	// Unlike the probe totals, these are actual game flows. Show both
-	// directions across remaps without including the player's IP or port.
-	flows := c.flows()
-	if len(flows) == 0 && t.GameFlows == 0 {
-		line("Игровой трафик", "fnport пока не увидел игровых соединений. Для разбора ошибки входа скопируйте отчёт сразу после попытки с включённым fnport.")
-	} else if len(flows) > 0 {
-		b.WriteString("\n<details><summary>Последние игровые соединения (пакеты за все смены порта)</summary>\n\n```\n")
-		for _, f := range flows[:min(8, len(flows))] {
-			kind := "управление"
-			if f.Match {
-				kind = "матч"
-			}
-			fmt.Fprintf(&b, "%s %s, порт сервера %d, отправок %d, ответов %d, смен порта %d\n",
-				f.Started.Format("15:04:05"), kind, f.Server.Port(), f.Out, f.In, f.Remaps)
-		}
-		b.WriteString("```\n</details>\n")
-	}
+	c.writeGameTraffic(&b)
 
 	var recent []string
 	for _, l := range logLines() {
@@ -162,6 +153,35 @@ func (c *controller) report(r *checkResult) string {
 	b.WriteString(strings.Join(recent, "\n"))
 	b.WriteString("\n```\n</details>\n")
 	return b.String()
+}
+
+// Uses typed counters, remote ports and cloud labels. Keep raw log lines out of this section.
+func (c *controller) writeGameTraffic(b *strings.Builder) {
+	line := func(k, v string) { fmt.Fprintf(b, "**%s** — %s\n", k, v) }
+	t := c.totals()
+	line("За этот запуск", fmt.Sprintf("игровых соединений %d, без годного порта %d, замёрзло %d, переведено на новый порт %d, "+
+		"%d из %d проверенных портов прошли", t.GameFlows, t.NoGood, t.Frozen, t.Remaps, t.Good, t.Tested))
+
+	// Unlike the probe totals, these are actual game flows. Show both
+	// directions across remaps without including the player's IP or port.
+	flows := c.flows()
+	if len(flows) == 0 && t.GameFlows == 0 {
+		line("Игровой трафик", "fnport пока не увидел игровых соединений.")
+	} else if len(flows) > 0 {
+		b.WriteString("\n<details><summary>Последние игровые соединения (пакеты за все смены порта)</summary>\n\n```\n")
+		for _, f := range flows[:min(8, len(flows))] {
+			kind := "управление"
+			if f.Match {
+				kind = "матч"
+			}
+			fmt.Fprintf(b, "%s %s, порт сервера %d, отправок %d, ответов %d, смен порта %d · %s\n",
+				f.Started.Format("15:04:05"), kind, f.Server.Port(), f.Out, f.In, f.Remaps, geo.CloudOf(f.Server.Addr()).Label())
+			if q := f.Initial; q.packets > 0 {
+				fmt.Fprintf(b, "  До первой отправки %d мс, в очереди %d, не поместилось %d\n", q.wait.Milliseconds(), q.packets, q.dropped)
+			}
+		}
+		b.WriteString("```\n</details>\n")
+	}
 }
 
 func (r *checkResult) writeChecks(line func(string, string)) {
@@ -241,18 +261,38 @@ func (r *checkResult) writeChecks(line func(string, string)) {
 	line("Применение проверки", "сама проверка не меняет фейк и TTL; рекомендация применяется только по кнопке")
 }
 
+func (s fortniteSnapshot) withRecentFortniteLog(report string, now time.Time) string {
+	attempts, note := recentFortniteLog(now)
+	if note != "" {
+		report += "\n**FortniteGame.log** — " + note + "\n"
+	}
+	return s.withFortniteAttempts(report, attempts)
+}
+
 // Append the game summary to the fnport snapshot taken at the time of the click.
 func (s fortniteSnapshot) withFortniteAttempts(report string, attempts []fortniteAttempt) string {
 	if len(attempts) == 0 {
-		return report + "\n**Вход в Fortnite**: в FortniteGame.log не найдены итоги недавних попыток.\n"
+		return report
 	}
 	var b strings.Builder
 	b.WriteString(report)
-	b.WriteString("\nВремя указано по итогам входа из FortniteGame.log. Попытка без итоговой записи может отсутствовать.\n")
+	b.WriteString("\nВремя событий Fortnite указано по местным часам.\n")
 	hasPeers, hasRoutes := false, false
 	for _, a := range attempts {
 		fmt.Fprintf(&b, "\n**Fortnite, %s**: %s\n", a.at.Format("15:04:05"), a.description())
+		if a.lastEvent != "" {
+			// Don't repeat the status or download result if that was the last event.
+			if a.entry.queued > 0 || a.failed != "" && a.entry.ticketHTTP != 0 {
+				a.writeEntry(&b)
+			}
+			continue
+		}
 		a.writeEntry(&b)
+		if a.findSkipped {
+			b.WriteString("Поиск сессии не начинался.\n")
+		} else if a.findOK {
+			b.WriteString("Игра нашла сессию.\n")
+		}
 		if s.writeRoutes(&b, a) {
 			hasRoutes = true
 		}

@@ -6,6 +6,8 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -131,6 +133,9 @@ type view struct {
 	connProbe           widget.Clickable
 	autoPingConnections bool
 	copyReport          widget.Clickable
+	saveZIP             widget.Clickable
+	zipDone             chan zipResult
+	zipError            bool
 	openIssue           widget.Clickable
 	reportMsg           string
 	reportDone          chan string
@@ -139,6 +144,7 @@ type view struct {
 
 	power      widget.Clickable
 	flowList   widget.List
+	regionList widget.List
 	mainList   widget.List
 	logs       widget.List
 	openLog    widget.Clickable
@@ -185,6 +191,7 @@ func newView(ctl *controller, ping *pinger, check *checker, open func(string), o
 	v := &view{ctl: ctl, ping: ping, check: check, open: open, onQuit: onQuit, th: th}
 	v.logo = paint.NewImageOp(icon.Draw(96, icon.None))
 	v.flowList.Axis = layout.Vertical
+	v.regionList.Axis = layout.Vertical
 	v.mainList.Axis = layout.Vertical
 	v.logs.Axis = layout.Vertical
 	v.warpPage.Axis = layout.Vertical
@@ -392,7 +399,29 @@ func (v *view) themeDark() bool {
 	return !v.sysLight
 }
 
+type zipResult struct {
+	filename string
+	err      error
+}
+
 func (v *view) frame(gtx C) {
+	if v.zipDone != nil {
+		select {
+		case result := <-v.zipDone:
+			v.zipDone = nil
+			v.zipError = result.err != nil
+			if v.zipError {
+				v.reportMsg = "Не удалось записать ZIP. Проверьте права на папку reports и свободное место."
+			} else {
+				v.reportMsg = "Сохранено в reports · " + result.filename
+				if v.open != nil {
+					v.open(filepath.Join(appDir(), "reports"))
+				}
+			}
+		default:
+		}
+	}
+
 	if v.reportDone != nil {
 		select {
 		case report := <-v.reportDone:
@@ -467,7 +496,7 @@ func (v *view) frame(gtx C) {
 		}))
 	if v.animating {
 		gtx.Execute(op.InvalidateCmd{})
-	} else if v.reportDone != nil {
+	} else if v.reportDone != nil || v.zipDone != nil {
 		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(50 * time.Millisecond)})
 	}
 }
@@ -956,33 +985,34 @@ func (v *view) countersCard(gtx C) D {
 
 // ---- summary: game servers
 
-var cols = []float32{0.22, 0.13, 0.20, 0.17, 0.09, 0.19}
+var cols = []float32{0.12, 0.29, 0.18, 0.15, 0.09, 0.17}
 
 func (v *view) tableRow(gtx C, cells []material.LabelStyle) D {
 	var kids []layout.FlexChild
 	for i, c := range cells {
 		c := c
 		c.MaxLines = 1
+		if i == 1 {
+			c.MaxLines = 2
+		}
 		kids = append(kids, layout.Flexed(cols[i], c.Layout))
 	}
 	return layout.Flex{Alignment: layout.Middle}.Layout(gtx, kids...)
 }
 
-type cityStat struct {
-	city                                string
+type regionStat struct {
+	region                              geo.CloudRegion
 	matches, flows, ok, rescued, failed int
 }
 
-// byCity: how the game's connections went in each city
-func byCity(flows []flowInfo) []cityStat {
-	order := []string{"Франкфурт", "Лондон", "Париж", "Европа"}
-	m := map[string]*cityStat{}
+func byRegion(flows []flowInfo) []regionStat {
+	m := map[geo.CloudRegion]*regionStat{}
 	for _, f := range flows {
-		c := geo.CityRU(f.Server.Addr())
-		st := m[c]
+		r := geo.CloudOf(f.Server.Addr())
+		st := m[r]
 		if st == nil {
-			st = &cityStat{city: c}
-			m[c] = st
+			st = &regionStat{region: r}
+			m[r] = st
 		}
 		st.flows++
 		if f.Match {
@@ -997,33 +1027,38 @@ func byCity(flows []flowInfo) []cityStat {
 			st.ok++
 		}
 	}
-	var out []cityStat
-	for _, c := range order {
-		if st := m[c]; st != nil {
-			out = append(out, *st)
-		}
+	out := make([]regionStat, 0, len(m))
+	for _, st := range m {
+		out = append(out, *st)
 	}
+	slices.SortFunc(out, func(a, b regionStat) int {
+		return strings.Compare(a.region.Label(), b.region.Label())
+	})
 	return out
 }
 
-var cityCols = []float32{0.22, 0.13, 0.16, 0.16, 0.18, 0.15}
+var regionCols = []float32{0.335, 0.095, 0.14, 0.15, 0.15, 0.13}
 
-func (v *view) citiesCard(gtx C, flows []flowInfo) D {
-	cs := byCity(flows)
+func (v *view) regionsCard(gtx C, flows []flowInfo) D {
+	rs := byRegion(flows)
 	return v.card(gtx, func(gtx C) D {
-		row := func(gtx C, cells []material.LabelStyle, c *color.NRGBA) D {
+		row := func(gtx C, cells []material.LabelStyle, country string) D {
 			var kids []layout.FlexChild
 			for i, l := range cells {
 				i, l := i, l
 				l.MaxLines = 1
-				kids = append(kids, layout.Flexed(cityCols[i], func(gtx C) D {
-					if i > 0 || c == nil {
+				if i == 0 {
+					l.MaxLines = 2
+				}
+				kids = append(kids, layout.Flexed(regionCols[i], func(gtx C) D {
+					if i > 0 || country == "" {
 						return l.Layout(gtx)
 					}
 					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx C) D { return dot(gtx, *c, 9) }), hspace(8),
-						layout.Rigid(func(gtx C) D { return drawFlag(gtx, cityCountry[l.Text], 12) }), hspace(7),
-						layout.Rigid(l.Layout))
+						layout.Rigid(func(gtx C) D { return drawFlag(gtx, country, 12) }), hspace(7),
+						layout.Flexed(1, func(gtx C) D {
+							return layout.Inset{Right: 9}.Layout(gtx, l.Layout)
+						}))
 				}))
 			}
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx, kids...)
@@ -1031,34 +1066,28 @@ func (v *view) citiesCard(gtx C, flows []flowInfo) D {
 		head := func(s string) material.LabelStyle { return v.label(12, colMuted, s) }
 		kids := []layout.FlexChild{
 			layout.Rigid(func(gtx C) D {
-				return row(gtx, []material.LabelStyle{head("Город"), head("Матчей"), head("Соединений"), head("Без проблем"),
-					head("Переведено"), head("Не удалось")}, nil)
+				return row(gtx, []material.LabelStyle{head("Облако и регион"), head("Матчей"), head("Соединений"), head("Без проблем"),
+					head("Переведено"), head("Не удалось")}, "")
 			}),
 			vspace(6),
 		}
-		for _, st := range cs {
-			st := st
-			c := colGreen
-			if st.rescued > 0 {
-				c = colYellow
-			}
-			if st.failed > 0 {
-				c = colRed
-			}
-			num := func(n int, warn color.NRGBA) material.LabelStyle {
-				col := colText
-				if n > 0 {
-					col = warn
+		kids = append(kids, layout.Rigid(func(gtx C) D {
+			gtx.Constraints.Max.Y = min(gtx.Constraints.Max.Y, gtx.Dp(136))
+			return v.list(gtx, &v.regionList, len(rs), func(gtx C, i int) D {
+				st := rs[i]
+				num := func(n int, warn color.NRGBA) material.LabelStyle {
+					col := colText
+					if n > 0 {
+						col = warn
+					}
+					return bold(v.label(14, col, fmt.Sprint(n)))
 				}
-				return bold(v.label(14, col, fmt.Sprint(n)))
-			}
-			kids = append(kids, layout.Rigid(func(gtx C) D {
 				return layout.Inset{Top: 5, Bottom: 5}.Layout(gtx, func(gtx C) D {
-					return row(gtx, []material.LabelStyle{v.label(14, colText, st.city), bold(v.label(14, colText, fmt.Sprint(st.matches))),
-						bold(v.label(14, colText, fmt.Sprint(st.flows))), num(st.ok, colGreen), num(st.rescued, colYellow), num(st.failed, colRed)}, &c)
+					return row(gtx, []material.LabelStyle{v.label(12, colText, st.region.DisplayLabel()), bold(v.label(14, colText, fmt.Sprint(st.matches))),
+						bold(v.label(14, colText, fmt.Sprint(st.flows))), num(st.ok, colGreen), num(st.rescued, colYellow), num(st.failed, colRed)}, st.region.CountryCode())
 				})
-			}))
-		}
+			})
+		}))
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 	})
 }
@@ -1071,19 +1100,19 @@ func (v *view) summary(gtx C) D {
 			if len(flows) == 0 {
 				return D{}
 			}
-			return layout.Inset{Bottom: 12}.Layout(gtx, func(gtx C) D { return v.citiesCard(gtx, flows) })
+			return layout.Inset{Bottom: 12}.Layout(gtx, func(gtx C) D { return v.regionsCard(gtx, flows) })
 		}),
 		layout.Flexed(1, func(gtx C) D {
 			if len(flows) == 0 {
 				return v.card(gtx, v.label(14, colMuted, "Соединений игры пока не было. Включите fnport и зайдите в матч: здесь появятся "+
-					"серверы, их города и порты, которые нашёл fnport.").Layout)
+					"облака, регионы и порты игровых серверов.").Layout)
 			}
 			head := func(s string) material.LabelStyle { return v.label(12, colMuted, s) }
 			gtx.Constraints.Min = gtx.Constraints.Max
 			return v.card(gtx, func(gtx C) D {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx C) D {
-						return v.tableRow(gtx, []material.LabelStyle{head("Сервер"), head("Город"), head("Порт игры → fnport"),
+						return v.tableRow(gtx, []material.LabelStyle{head("Порт серв."), head("Облако и регион"), head("Игра → fnport"),
 							head("Пакеты ↑ / ↓"), head("Начало"), head("Состояние")})
 					}),
 					vspace(8),
@@ -1114,8 +1143,8 @@ func (v *view) summary(gtx C) D {
 							}
 							return layout.Inset{Top: 7, Bottom: 7}.Layout(gtx, func(gtx C) D {
 								return v.tableRow(gtx, []material.LabelStyle{
-									v.label(13, tc, f.Server.String()),
-									v.label(13, tc, geo.CityRU(f.Server.Addr())),
+									v.label(13, tc, fmt.Sprint(f.Server.Port())),
+									v.label(12, tc, geo.CloudOf(f.Server.Addr()).DisplayLabel()),
 									v.label(13, tc, port),
 									v.label(13, tc, fmt.Sprintf("%s / %s", short(f.Out), short(f.In))),
 									v.label(13, tc, f.Started.Format("15:04")),
@@ -1290,13 +1319,22 @@ func (v *view) settingsTab(gtx C) D {
 		v.check.start(v.ctl.settings())
 		v.reportMsg, v.checkMsg = "", ""
 	}
-	if v.copyReport.Clicked(gtx) && v.reportDone == nil {
+	if v.saveZIP.Clicked(gtx) && v.reportDone == nil && v.zipDone == nil {
+		done := make(chan zipResult, 1)
+		v.zipDone, v.reportMsg, v.zipError = done, "Готовлю архив…", false
+		go func(c *controller) {
+			filename, err := c.saveDiagnostics(filepath.Join(appDir(), "reports"), time.Now())
+			done <- zipResult{filename, err}
+		}(v.ctl)
+	}
+	if v.copyReport.Clicked(gtx) && v.reportDone == nil && v.zipDone == nil {
+		v.zipError = false
 		now, report := time.Now(), v.ctl.report(res)
 		snapshot := v.ctl.fortniteSnapshot()
 		done := make(chan string, 1)
 		v.reportDone, v.reportMsg = done, "Готовлю отчёт…"
 		go func() {
-			done <- snapshot.withFortniteAttempts(report, recentFortniteAttempts(now))
+			done <- snapshot.withRecentFortniteLog(report, now)
 		}()
 	}
 	if v.openIssue.Clicked(gtx) && v.open != nil {
@@ -1435,16 +1473,22 @@ func (v *view) checkCard(gtx C, running bool, lines []string, res *checkResult, 
 				}))
 			}
 		}
+		ready := v.reportDone == nil && v.zipDone == nil
 		kids = append(kids, vspace(12), layout.Rigid(func(gtx C) D {
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(func(gtx C) D {
-					return v.button(gtx, &v.copyReport, "Скопировать отчёт", false, v.reportDone == nil)
-				}),
-				hspace(10),
-				layout.Rigid(func(gtx C) D { return v.button(gtx, &v.openIssue, "Открыть issue на GitHub", false, true) }),
-				hspace(12),
-				layout.Flexed(1, v.label(13, colGreen, v.reportMsg).Layout))
-		}), vspace(6), layout.Rigid(v.label(12, colMuted, "Копируйте сразу после ошибки — запускать проверку провайдера не нужно. Ваши IP-адреса скрыты; при создании issue укажите провайдера, режим игры и код острова.").Layout))
+				layout.Rigid(func(gtx C) D { return v.button(gtx, &v.copyReport, "Скопировать отчёт", false, ready) }),
+				hspace(8),
+				layout.Rigid(func(gtx C) D { return v.button(gtx, &v.saveZIP, "Сохранить ZIP", false, ready) }),
+				hspace(8),
+				layout.Rigid(func(gtx C) D { return v.button(gtx, &v.openIssue, "Создать issue", false, true) }))
+		}), vspace(8), layout.Rigid(v.label(12, colMuted, "Скопируйте отчёт сразу после ошибки. Проверять провайдера не нужно. Если нужны подробности, сохраните ZIP со статистикой fnport и событиями Fortnite. В нём нет IP и исходных логов. Отправка вручную.").Layout))
+		if v.reportMsg != "" {
+			col := colGreen
+			if v.zipError {
+				col = colRed
+			}
+			kids = append(kids, vspace(6), layout.Rigid(v.label(13, col, v.reportMsg).Layout))
+		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 	})
 }

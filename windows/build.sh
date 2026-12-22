@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds dist/fnport-windows-<version>.zip (the program) and dist/fnport-windows-probe-<version>.zip
-# (the probe) for Windows x64, each with wintun.dll. The version is the first argument, else git describe.
+# (the probe) for Windows x64. The app embeds wintun.dll and the probe ships it alongside.
+# The version is the first argument, else git describe.
 # Needs Go (the version in go.mod or newer) and zip; runs on Linux and macOS.
 set -eu
 cd "$(dirname "$0")"
@@ -48,15 +49,10 @@ licenses() {
 	fi
 } > fnport/licenses.txt
 
-go vet -tags "$BUILD_TAGS" ./...
-GOOS=windows GOARCH=amd64 go vet -tags "$BUILD_TAGS" ./...
-go test -tags "$BUILD_TAGS" -count=1 ./...
-
 # wintun.dll 0.14.1, signed by WireGuard LLC, taken unmodified from the sing-tun Go module:
 # the Go checksum database vouches for the module, the hash pins the file
 WINTUN_MOD=github.com/sagernet/sing-tun@v0.9.6
-WINTUN_SHA256=e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce
-mkdir -p dist
+WINTUN_SHA256=$(cat internal/wnet/wintun.sha256)
 tmp=$(mktemp -d "$PWD/dist/build.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 # (the module's zip: extracting it would need the module's newer Go)
@@ -65,33 +61,48 @@ dll="$tmp/wintun.dll"
 unzip -p "$modzip" "$WINTUN_MOD/internal/wintun/amd64/wintun.dll" > "$dll"
 echo "$WINTUN_SHA256  $dll" | sha256sum -c - >/dev/null
 
+# The overlay provides the verified DLL to go:embed without writing into the source tree.
+overlay="$tmp/wintun-overlay.json"
+printf '{"Replace":{"fnport/wintun_amd64.dll":"dist/%s/wintun.dll"}}\n' "${tmp##*/}" > "$overlay"
+APP_TAGS="${BUILD_TAGS:+$BUILD_TAGS,}wintun_embed"
+
+go vet -tags "$BUILD_TAGS" ./...
+GOOS=windows GOARCH=amd64 go vet -overlay "$overlay" -tags "$APP_TAGS" ./...
+go test -tags "$BUILD_TAGS" -count=1 ./...
+
 # the program's icon and manifest (administrator rights, sharp on scaled screens) into the exe
 go run ./tools/mkicon fnport/winres
 (cd fnport && go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch amd64)
 
-# pack NAME PKG ZIP [LDFLAGS]: dist/ZIP-<version>.zip with NAME.exe and wintun.dll. The program
+# pack NAME PKG ZIP [LDFLAGS]: build and package NAME.exe in dist/ZIP-<version>.zip. The app
 # carries its license texts inside; the probe, a plain console tool, gets them as files
 pack() {
-	out="$tmp/$1"
+	name=$1 pkg=$2 zip_name=$3 platform_flags=${4:-}
+	if [ "$name" = fnport ]; then
+		set -- -overlay "$overlay" -tags "$APP_TAGS"
+	else
+		set -- -tags "$BUILD_TAGS"
+	fi
+	out="$tmp/$name"
 	mkdir -p "$out" dist
-	GOOS=windows GOARCH=amd64 go build -tags "$BUILD_TAGS" -trimpath \
-		-ldflags "-s -w -X main.version=$VER -X main.devTrace=${FNPORT_DEV_TRACE:-off} ${4:-}" \
-		-o "$out/$1.exe" "./$2"
-	cp "$dll" "$out/wintun.dll"
-	if [ "$1" = fnport ] && [ -n "${FNPORT_SING_BOX_DIR:-}" ]; then
+	GOOS=windows GOARCH=amd64 go build "$@" -trimpath \
+		-ldflags "-s -w -X main.version=$VER -X main.devTrace=${FNPORT_DEV_TRACE:-off} $platform_flags" \
+		-o "$out/$name.exe" "./$pkg"
+	if [ "$name" = fnport ] && [ -n "${FNPORT_SING_BOX_DIR:-}" ]; then
 		cp "$FNPORT_SING_BOX_DIR/sing-box.exe" "$out/sing-box.exe"
 		if [ "${FNPORT_DEV_TRACE:-off}" = on ] && [ -f ../docs/connections-dev.md ]; then
 			cp ../docs/connections-dev.md "$out/README-dev.md"
 		fi
 	fi
-	if [ "$1" != fnport ]; then
+	if [ "$name" != fnport ]; then
+		cp "$dll" "$out/wintun.dll"
 		cp third_party/wintun-LICENSE.txt "$out/wintun-LICENSE.txt"
 		cp ../fnport/files/quic_initial_vk_com.bin.LICENSE "$out/quic-fakes-LICENSE.txt"
-		licenses "./$2" > "$out/third-party-licenses.txt"
+		licenses "./$pkg" > "$out/third-party-licenses.txt"
 	fi
-	rm -f "dist/$3-$VER.zip"
-	(cd "$tmp" && zip -qr - "$1") > "dist/$3-$VER.zip"
-	ls -l "dist/$3-$VER.zip"
+	rm -f "dist/$zip_name-$VER.zip"
+	(cd "$tmp" && zip -qr - "$name") > "dist/$zip_name-$VER.zip"
+	ls -l "dist/$zip_name-$VER.zip"
 }
 
 pack fnport-probe probe fnport-windows-probe

@@ -1,7 +1,6 @@
 package wnet
 
 import (
-	"errors"
 	"fmt"
 	"net/netip"
 	"sync"
@@ -67,8 +66,8 @@ func OpenTun(name string, routes []netip.Prefix) (Dev, netip.Addr, error) {
 // OpenTunWithDNS creates the adapter, optionally configures interface DNS servers on it,
 // and installs the initial IPv4 routes.
 func OpenTunWithDNS(name string, routes []netip.Prefix, dns []netip.Addr) (Dev, netip.Addr, error) {
-	if p := WintunMissing(); p != "" {
-		return nil, netip.Addr{}, errors.New(p)
+	if err := PrepareWintun(nil); err != nil {
+		return nil, netip.Addr{}, err
 	}
 	tun.WintunTunnelType = "fnport" // adapter type fnport, not WireGuard
 	dev, err := tun.CreateTUN(name, 1420)

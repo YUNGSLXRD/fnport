@@ -132,3 +132,99 @@ func TestFortniteStandaloneErrorsWithoutSummary(t *testing.T) {
 		t.Fatal("private data leaked from standalone error")
 	}
 }
+
+// Most parser tests exercise just the two most recent entries.
+func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
+	return analyzeFortniteLog(data, now).attempts
+}
+
+func recentFortniteAttempts(now time.Time) []fortniteAttempt {
+	attempts, _ := recentFortniteLog(now)
+	return attempts
+}
+
+func TestFortniteTimelineBeforeSummary(t *testing.T) {
+	now := time.Date(2026, 12, 6, 21, 1, 0, 0, time.UTC)
+	completed := gameSummary("2026.12.06-21.00.00:000", "Find Session - 100ms - Success:\nTravel To Session - 1s - Success:")
+	queue := entryLogLine("02:000", entryMatchmaking+entryTicketRequest) + entryLogLine("02:012", entryMatchmaking+entryTicketResponse+"200 Response: private-data") + entryLogLine("03:012", entryMatchmaking+entryQueuedMessage)
+	fail := entryLogLine("04:001", entryMatchmaking+"HandleWebSocketMessage - match.matchmaking_time_limit_exceeded.405") +
+		entryLogLine("04:002", entryMatchmaking+"HandleError - match.matchmaking_time_limit_exceeded.405")
+	for _, tt := range []struct{ name, extra, want string }{
+		{"pending", "", "Подтверждена очередь"},
+		{"timeout", fail, "Служба подбора сообщила о таймауте"},
+		{"truncated summary", fail + gameSummary("2026.12.06-21.00.04:005", "Call Matchmaking Service - 75s - Fai"), "Служба подбора сообщила о таймауте"},
+		{"connection problem", entryLogLine("04:002", entryMatchmaking+"HandleWebSocketConnectionError - private-reason"), "Ошибка соединения со службой подбора"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			log := analyzeFortniteLog([]byte(completed+queue+tt.extra), now)
+			if len(log.attempts) != 2 || len(log.summaries) != 1 || !log.attempts[0].travelOK {
+				t.Fatal("missing summary or partial entry")
+			}
+			rep := fortniteSnapshot{}.withFortniteAttempts("base", log.attempts)
+			for _, want := range []string{"Игра нашла сессию", tt.want, "HTTP 200", "(Queued) — 1", "Итоговой сводки нет"} {
+				if strings.Count(rep, want) != 1 {
+					t.Errorf("want exactly one %q", want)
+				}
+			}
+			if strings.Contains(rep, "private-") || strings.Contains(rep, "https://") || strings.Contains(rep, "таймауте") != strings.Contains(tt.extra, ".405") {
+				t.Fatal("unexpected data or timeout")
+			}
+		})
+	}
+}
+
+func TestFortniteTimelineNewTicket(t *testing.T) {
+	now := time.Date(2026, 12, 6, 21, 1, 0, 0, time.UTC)
+	first := entryLogLine("01:000", entryMatchmaking+entryTicketResponse+"200") + entryLogLine("02:000", entryMatchmaking+entryQueuedMessage)
+	retry := entryLogLine("03:000", entryMatchmaking+entryTicketRequest) + entryLogLine("03:001", entryMatchmaking+entryQueuedMessage) + entryLogLine("04:000", entryMatchmaking+entryTicketResponse+"403 Response: private-response")
+	got := parseFortniteAttempts([]byte(first+retry), now)
+	if len(got) != 1 || got[0].entry.ticketHTTP != 403 || got[0].entry.queued != 0 {
+		t.Fatal("retry inherited queue from a different ticket")
+	}
+	rep := fortniteSnapshot{}.withFortniteAttempts("", got)
+	if strings.Count(rep, "HTTP 403") != 1 || strings.Contains(rep, "private-") || strings.Contains(rep, "HTTP 200") {
+		t.Fatal("wrong response in report")
+	}
+}
+
+func TestFortniteTimelineReadStatus(t *testing.T) {
+	now := time.Date(2026, 12, 6, 21, 1, 0, 0, time.UTC)
+	dir := diagnosticTestLogs(t)
+	file := filepath.Join(dir, "FortniteGame.log")
+	check := func(want string) {
+		t.Helper()
+		rep := fortniteSnapshot{}.withRecentFortniteLog("base", now)
+		if !strings.HasPrefix(rep, "base") || !strings.Contains(rep, want) || strings.Contains(rep, dir) {
+			t.Errorf("expected status %q", want)
+		}
+	}
+	check("Журнал не найден")
+	for _, tt := range []struct{ body, want string }{
+		{"", "Журнал пуст"},
+		{"unrecognized private content", "не распознан"},
+		{"[2026.12.06-19.00.00:000][7]LogInit: name", "старше 30 минут"},
+		{"[2026.12.06-22.00.00:000][7]LogInit: name", "опережает"},
+		{entryLogLine("13:000", "LogInit: name"), "события входа не найдены"},
+	} {
+		if err := os.WriteFile(file, []byte(tt.body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(tt.want)
+	}
+	if err := os.Rename(file, filepath.Join(dir, "unrelated.log")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(file, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check("Не удалось прочитать")
+	backup := filepath.Join(dir, "FortniteGame-backup-private.log")
+	if err := os.WriteFile(backup, []byte(entryLogLine("10:000", entryMatchmaking+entryTicketResponse+"403")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(backup, now, now); err != nil {
+		t.Fatal(err)
+	}
+	check("резервного журнала")
+	check("HTTP 403")
+}
